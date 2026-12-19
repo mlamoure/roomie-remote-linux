@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Roomie Linux
+Comment=Control devices on your local network
+Exec=roomie-linux
+Icon=io.github.mlamoure.RoomieLinux
+Terminal=false
+Categories=Utility;
