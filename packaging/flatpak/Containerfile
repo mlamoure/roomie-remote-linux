@@ -1,0 +1,30 @@
+FROM docker.io/library/debian:trixie-slim
+ARG ARCH
+ARG RUST_VERSION=1.100.1
+RUN set -eux; \
+    case "$ARCH" in aarch64) target_deb=arm64 ;; x86_64) target_deb=amd64 ;; *) exit 2 ;; esac; \
+    native_deb="$(dpkg --print-architecture)"; \
+    cross_packages=""; \
+    if [ "$target_deb" != "$native_deb" ]; then \
+      dpkg --add-architecture "$target_deb"; \
+      cross_packages="gcc-$ARCH-linux-gnu g++-$ARCH-linux-gnu"; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl build-essential clang pkgconf cmake flatpak desktop-file-utils \
+      $cross_packages \
+      "libfontconfig-dev:$target_deb" "libfreetype-dev:$target_deb" \
+      "libwayland-dev:$target_deb" "libxkbcommon-dev:$target_deb" \
+      "libxkbcommon-x11-dev:$target_deb" "libxcb1-dev:$target_deb" \
+      "libxcb-shape0-dev:$target_deb" "libxcb-xfixes0-dev:$target_deb" \
+      "libssl-dev:$target_deb"; \
+    rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+ENV PATH="/opt/cargo/bin:$PATH"
+RUN curl -fsSLo /tmp/rustup.sh https://sh.rustup.rs \
+ && sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION" \
+ && rustup target add "$ARCH-unknown-linux-gnu" \
+ && rm /tmp/rustup.sh
+# Flatpak uses the host GdkPixbuf SVG loader during export.
+RUN apt-get update && apt-get install -y --no-install-recommends librsvg2-common \
+    && rm -rf /var/lib/apt/lists/*

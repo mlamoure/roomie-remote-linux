@@ -1,0 +1,23 @@
+# From the Roomie Linux source checkout:
+#   cd packaging/arch && makepkg
+pkgname=roomie-linux
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A desktop remote for devices on your local network'
+arch=('x86_64' 'aarch64')
+license=('custom')
+depends=('fontconfig' 'freetype2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+         'vulkan-icd-loader' 'wayland' 'openssl')
+makedepends=('cargo' 'clang' 'cmake' 'pkgconf')
+
+prepare() {
+  cargo fetch --locked --manifest-path "$startdir/../../Cargo.toml"
+}
+
+build() {
+  cargo build --release --frozen --manifest-path "$startdir/../../Cargo.toml" --target-dir "$srcdir/target"
+}
+
+package() {
+  "$startdir/../linux/install.sh" "$srcdir/target/release/roomie-linux" "$pkgdir/usr"
+}
