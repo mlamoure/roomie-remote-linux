@@ -2,10 +2,10 @@
 #   cd packaging/arch && makepkg
 pkgname=roomie-linux
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='A desktop remote for devices on your local network'
 arch=('x86_64' 'aarch64')
-license=('custom')
+license=('MIT')
 depends=('fontconfig' 'freetype2' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
          'vulkan-icd-loader' 'wayland' 'openssl')
 makedepends=('cargo' 'clang' 'cmake' 'pkgconf')

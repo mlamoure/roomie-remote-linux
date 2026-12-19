@@ -19,4 +19,4 @@ On first launch, choose a controller from the list or enter its address. The app
 
 [Keyboard shortcuts](GUIDE.md#keyboard-controls) · [Floating Mini on Omarchy](GUIDE.md#floating-mini-on-omarchy-and-hyprland)
 
-Roomie Linux is an independent project unaffiliated with Roomie Remote.
+Roomie Linux is an independent project unaffiliated with Roomie Remote. Licensed under the [MIT License](LICENSE).

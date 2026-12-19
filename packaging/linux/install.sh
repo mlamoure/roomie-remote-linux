@@ -9,3 +9,4 @@ app_id=io.github.mlamoure.RoomieLinux
 install -Dm755 "$binary" "$prefix/bin/roomie-linux"
 install -Dm644 "$assets/$app_id.desktop" "$prefix/share/applications/$app_id.desktop"
 install -Dm644 "$assets/$app_id.svg" "$prefix/share/icons/hicolor/scalable/apps/$app_id.svg"
+install -Dm644 "$assets/../../LICENSE" "$prefix/share/licenses/roomie-linux/LICENSE"

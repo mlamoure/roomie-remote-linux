@@ -2,6 +2,7 @@
 name = "roomie-linux"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 description = "Independent Linux remote for a Roomie primary controller"
 
