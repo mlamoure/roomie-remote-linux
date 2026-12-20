@@ -1,4 +1,4 @@
-# Roomie Linux
+# Roomie Remote for Linux
 
 Control your TV and music from your Linux desktop using the rooms and activities you’ve already set up in [Roomie Remote](https://roomieremote.com/).
 
