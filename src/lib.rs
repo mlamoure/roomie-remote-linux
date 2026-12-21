@@ -1,10 +1,11 @@
 pub mod discovery;
+pub mod lexicon;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::blocking::RequestBuilder;
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
@@ -25,7 +26,46 @@ pub struct Room {
     pub activities: Vec<Activity>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// What a room is doing, as the controller reports it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RoomState<'a> {
+    Off,
+    /// Running one of the room's listed activities.
+    Running(&'a Activity),
+    /// Running an activity that is not in the room's list (by its reported id).
+    Unlisted(&'a str),
+}
+
+impl Room {
+    pub fn state(&self) -> RoomState<'_> {
+        let Some(current) = self.current.as_deref() else {
+            return RoomState::Off;
+        };
+        // Only an exact id names a listed activity. A toggle pair (`X+`, `X-`) shares its base
+        // id, so a bare or differently-suffixed report could mean either half: the room is on,
+        // but which listed activity runs is not something the controller said.
+        self.activities
+            .iter()
+            .find(|activity| activity.id == current)
+            .map_or(RoomState::Unlisted(current), RoomState::Running)
+    }
+
+    /// The listed activity the room is running, if any.
+    pub fn running(&self) -> Option<&Activity> {
+        match self.state() {
+            RoomState::Running(activity) => Some(activity),
+            _ => None,
+        }
+    }
+}
+
+/// Toggle activities carry a `+` (on) or `-` (off) suffix that the controller
+/// may or may not repeat when it reports the current activity.
+pub fn base_id(id: &str) -> &str {
+    id.strip_suffix(['+', '-']).unwrap_or(id)
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Activity {
     #[serde(rename = "activityuuid")]
     pub id: String,
@@ -203,11 +243,10 @@ impl Client {
                 .post(self.endpoint("remote/press"))
                 .json(&json!({ "button": button, "roomuuid": room_uuid, "action": "tap" })),
         )?;
-        if let Some(dispatched) = response.get("dispatched") {
-            ensure!(
-                dispatched.as_bool() == Some(true),
-                "Roomie did not dispatch the button press"
-            );
+        if let Some(dispatched) = response.get("dispatched")
+            && dispatched.as_bool() != Some(true)
+        {
+            return Err(Refused("Roomie did not dispatch the button press".into()).into());
         }
         Ok(())
     }
@@ -224,34 +263,120 @@ impl Client {
             .context("Could not reach the Roomie controller")?;
         let status = response.status();
         if !status.is_success() {
-            match status {
-                StatusCode::NOT_FOUND => {
-                    bail!(
-                        "Roomie returned HTTP 404. Check the controller version and the room or activity."
-                    )
-                }
-                StatusCode::CONFLICT => {
-                    bail!("Roomie returned HTTP 409. The room has no running activity.")
-                }
-                StatusCode::UNPROCESSABLE_ENTITY => {
-                    bail!("Roomie returned HTTP 422. The activity does not support this command.")
-                }
-                _ => bail!("Roomie returned HTTP {status}"),
-            }
+            return Err(HttpStatus(status).into());
         }
 
         let envelope: Envelope = response.json().context("Invalid Roomie API response")?;
         let code = StatusCode::from_u16(envelope.co).context("Invalid Roomie API status code")?;
-        ensure!(
-            envelope.st == "success" && code.is_success(),
-            "Roomie rejected the request with API status {code}"
-        );
+        if envelope.st != "success" || !code.is_success() {
+            return Err(Refused(format!(
+                "Roomie rejected the request with API status {code}"
+            ))
+            .into());
+        }
         serde_json::from_value(envelope.da).context("Invalid Roomie API response data")
     }
 }
 
+/// A non-success HTTP status from the controller.
+#[derive(Debug)]
+struct HttpStatus(StatusCode);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            StatusCode::NOT_FOUND => f.write_str(
+                "Roomie returned HTTP 404. Check the controller version and the room or activity.",
+            ),
+            StatusCode::CONFLICT => {
+                f.write_str("Roomie returned HTTP 409. The room has no running activity.")
+            }
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                f.write_str("Roomie returned HTTP 422. The activity does not support this command.")
+            }
+            status => write!(f, "Roomie returned HTTP {status}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// A request the controller (or this client, before sending) refused outright, so nothing ran.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Why a command failed, for the user.
+#[derive(Debug, PartialEq)]
+pub struct Failure {
+    /// A plain sentence.
+    pub reason: String,
+    /// The controller certainly did not act on it: it could not be reached, or it answered
+    /// with an error. Otherwise (no answer in time, an unreadable answer) it may have acted.
+    pub not_sent: bool,
+}
+
+/// A plain sentence for the user explaining why a command failed.
+pub fn reason(error: &anyhow::Error) -> String {
+    failure(error).reason
+}
+
+pub fn failure(error: &anyhow::Error) -> Failure {
+    let certain = |reason: &str| Failure {
+        reason: reason.into(),
+        not_sent: true,
+    };
+    for cause in error.chain() {
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            // A connect timeout is also a timeout: check connect first.
+            if error.is_connect() {
+                return certain("The controller couldn't be reached.");
+            }
+            return Failure {
+                reason: if error.is_timeout() {
+                    "The controller didn't answer within 5 seconds."
+                } else {
+                    "The controller's answer couldn't be read."
+                }
+                .into(),
+                not_sent: false,
+            };
+        }
+        if cause.downcast_ref::<Refused>().is_some() {
+            return certain("The controller didn't accept it.");
+        }
+        if let Some(HttpStatus(status)) = cause.downcast_ref() {
+            return certain(&match *status {
+                StatusCode::NOT_FOUND => {
+                    "The controller doesn't know this room or activity.".into()
+                }
+                StatusCode::CONFLICT => "The room has no running activity.".into(),
+                StatusCode::UNPROCESSABLE_ENTITY => "This activity doesn't support it.".into(),
+                status => format!(
+                    "The controller answered with an error (HTTP {}).",
+                    status.as_u16()
+                ),
+            });
+        }
+    }
+    // Anything else happened while reading the answer (invalid data): the request went out.
+    Failure {
+        reason: "The controller's answer couldn't be read.".into(),
+        not_sent: false,
+    }
+}
+
 fn check_identifier(value: &str, label: &str) -> Result<()> {
-    ensure!(!value.trim().is_empty(), "Missing {label}");
+    if value.trim().is_empty() {
+        return Err(Refused(format!("Missing {label}")).into());
+    }
     Ok(())
 }
 

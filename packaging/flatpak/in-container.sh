@@ -44,7 +44,9 @@ flatpak build-finish --command=roomie-linux \
   --share=network --filesystem='~/.local/state/omarchy:ro' "$work/app"
 # Docker isolates the local icon validator. Nested bubblewrap needs extra host privileges.
 flatpak build-export --disable-sandbox --arch="$arch" "$work/repo" "$work/app" stable
-bundle="$work/roomie-linux-0.2.0-$arch.flatpak"
+# The package version is the first `version =` line of Cargo.toml ([package] comes first).
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+bundle="$work/roomie-linux-$version-$arch.flatpak"
 flatpak build-bundle --arch="$arch" --runtime-repo="$flathub" "$work/repo" "$bundle" "$app_id" stable
 install -m644 -o "${OUTPUT_UID:?}" -g "${OUTPUT_GID:?}" "$bundle" /out/
 printf '%s\n' "target/flatpak/$(basename "$bundle")"

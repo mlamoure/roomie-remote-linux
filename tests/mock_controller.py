@@ -1,0 +1,215 @@
+"""Synthetic Roomie Primary Controller for tests. Never point it at, or use it beside, real equipment.
+
+Usage: python3 tests/mock_controller.py [default|large]   (or MOCK_SCENARIO=large)
+
+Listens on 127.0.0.1:${MOCK_PORT:-47147} and prints each POST body (a Python dict) on stdout,
+one per line; the test scripts redirect that to /evidence/requests.txt.
+
+Scenarios:
+  default  exactly what tests/desktop.sh always served: two rooms, Apple-TV-style capabilities,
+           static state (starting an activity or pressing Off changes nothing).
+  large    15 rooms with long names, a room that is off, one with no activities, one running an
+           activity missing from its list, a toggle pair (ids ending in + and -), a TV-style
+           activity with channel, digit, colour and extended buttons, and an Apple-TV-style one.
+           State follows commands: runactivity makes that activity current (after start-delay),
+           ActivityOff turns the room off.
+
+Behaviour switches, read again on every request from the control file
+${MOCK_CONTROL:-/tmp/roomie-mock-control} (one per line; write or delete the file at any time):
+  offline        close every connection without answering (connection reset)
+  hang           accept but never answer (the client times out)
+  delay 1.5      wait this many seconds before every answer
+  fail VolumeUp  answer a press of this button with HTTP 422 (repeat the line for more buttons)
+  start-delay 3  large only: report a started activity as current only after this many seconds
+The same switches can be set at launch with MOCK_OFFLINE=1, MOCK_HANG=1, MOCK_DELAY=1.5,
+MOCK_FAIL=VolumeUp,Guide and MOCK_START_DELAY=3.
+"""
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+SCENARIO = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("MOCK_SCENARIO", "default")
+PORT = int(os.environ.get("MOCK_PORT", "47147"))
+CONTROL = os.environ.get("MOCK_CONTROL", "/tmp/roomie-mock-control")
+
+APPLE_TV = ("Left Right Up Down Select PlayPause Back Home Menu VolumeUp VolumeDown "
+            "VolumeMuteToggle PreviousTrack NextTrack Rewind FastForward").split()
+TV = (APPLE_TV + "ChannelUp ChannelDown ChannelPrevious ChannelEnter Guide Info Exit Stop Record "
+      "SkipForward SkipBackward Replay Advance Play Pause Red Green Yellow Blue Dash Enter "
+      "PageUp PageDown DVR OnDemand Live Audio CC Subtitle AspectRatio PictureMode InputToggle "
+      "PowerToggle ActivityOff".split() + [f"Digit{n}" for n in range(10)])
+AUDIO = "VolumeUp VolumeDown VolumeMuteToggle PlayPause PreviousTrack NextTrack".split()
+
+
+def default_scenario():
+    activities = [{"name": name, "activityuuid": str(i)} for i, name in
+                  enumerate(["Watch Plex", "Watch Netflix", "Watch TV"])]
+    activities[0]["ic"] = "logo-appletv"
+    activities[1]["ic"] = "logo-netflix"
+    activities[2]["ic"] = "ch-abc"
+    rooms = [{"roomname": "Living Room", "roomuuid": "R1", "currentactivityuuid": "0",
+              "currentactivityoff": False, "activities": activities},
+             {"roomname": "Studio", "roomuuid": "R2", "activities": []}]
+    return rooms, {}
+
+
+def large_scenario():
+    """Returns rooms and {activity id: buttons}; unlisted activities get APPLE_TV."""
+    caps = {}
+
+    def act(aid, name, icon=None, buttons=None):
+        if buttons is not None:
+            caps[aid] = buttons
+        entry = {"name": name, "activityuuid": aid}
+        if icon:
+            entry["ic"] = icon
+        return entry
+
+    def room(rid, name, activities, current=None):
+        data = {"roomname": name, "roomuuid": rid, "activities": activities,
+                "currentactivityoff": current is None}
+        if current is not None:
+            data["currentactivityuuid"] = current
+        return data
+
+    rooms = [
+        room("L01", "Family Room", [
+            act("A01", "Watch TV", "ch-espn", TV),
+            act("A02", "Watch Apple TV", "logo-appletv"),
+            act("A03", "Watch Plex", "logo-plex"),
+            act("A04", "Play Xbox", "logo-xbox"),
+            act("A05", "Listen to Music", None, AUDIO),
+        ], current="A01"),
+        room("L02", "Kitchen", [act("A06", "Kitchen Radio", None, AUDIO),
+                                act("A07", "Watch Netflix", "logo-netflix")]),
+        room("L03", "Upstairs Guest Suite Media Wall and Reading Nook", [
+            act("A08", "Watch Apple TV in the Guest Suite With Surround Sound", "logo-appletv"),
+            act("A09", "Watch Over-the-Air Television With the Long Antenna", None, TV),
+        ], current="A08"),
+        room("L04", "Storage Room", []),
+        room("L05", "Workshop", [act("A10", "Shop Radio", None, AUDIO)], current="X99"),
+        room("L06", "Den", [act("T01+", "Fireplace Lights On"), act("T01-", "Fireplace Lights Off")],
+             current="T01+"),
+        room("L07", "Studio", [act("A11", "Watch Zidoo", "logo-zidoo"),
+                               act("A12", "Record Session", None, AUDIO)]),
+        room("L08", "Bedroom One", [act("A13", "Watch Apple TV", "logo-appletv")]),
+        room("L09", "Bedroom Two", [act("A14", "Watch TV", None, TV)]),
+        room("L10", "Basement Theater", [act(f"B{n:02}", f"Scene {n}") for n in range(1, 12)]),
+        room("L11", "Gym", [act("A15", "Workout Mix", None, AUDIO)]),
+        room("L12", "Office", [act("A16", "Focus Music", None, AUDIO)]),
+        room("L13", "Patio", [act("A17", "Outdoor Speakers", None, AUDIO)]),
+        room("L14", "Sunroom", [act("A18", "Watch Plex", "logo-plex")]),
+        room("L15", "Attic Lounge", [act("A19", "Play Xbox", "logo-xbox")]),
+    ]
+    caps["X99"] = AUDIO  # The Workshop runs an activity that is not in its own list.
+    return rooms, caps
+
+
+ROOMS, CAPS = {"default": default_scenario, "large": large_scenario}[SCENARIO]()
+STATEFUL = SCENARIO != "default"
+LOCK = threading.Lock()
+PENDING = []  # (time, room, activity) starts not yet reported
+
+
+def switches():
+    env = {"offline": os.environ.get("MOCK_OFFLINE") == "1",
+           "hang": os.environ.get("MOCK_HANG") == "1",
+           "delay": float(os.environ.get("MOCK_DELAY", "0")),
+           "start-delay": float(os.environ.get("MOCK_START_DELAY", "0")),
+           "fail": {b for b in os.environ.get("MOCK_FAIL", "").split(",") if b}}
+    try:
+        with open(CONTROL) as control:
+            lines = [line.split() for line in control if line.strip()]
+    except FileNotFoundError:
+        return env
+    for words in lines:
+        if words[0] in ("offline", "hang"):
+            env[words[0]] = True
+        elif words[0] in ("delay", "start-delay") and len(words) > 1:
+            env[words[0]] = float(words[1])
+        elif words[0] == "fail" and len(words) > 1:
+            env["fail"].add(words[1])
+    return env
+
+
+def room_of(activity):
+    return next((r for r in ROOMS if any(a["activityuuid"] == activity for a in r["activities"])), None)
+
+
+def settle():
+    now = time.monotonic()
+    for item in [p for p in PENDING if p[0] <= now]:
+        PENDING.remove(item)
+        item[1]["currentactivityuuid"] = item[2]
+        item[1]["currentactivityoff"] = False
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def gate(self):
+        state = switches()
+        if state["offline"]:
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.close_connection = True
+            return None
+        if state["hang"]:
+            time.sleep(120)
+            self.close_connection = True
+            return None
+        time.sleep(state["delay"])
+        return state
+
+    def do_GET(self):
+        if self.gate() is None:
+            return
+        url = urlsplit(self.path)
+        with LOCK:
+            settle()
+            if url.path == "/api/v1/remote/capabilities":
+                activity = parse_qs(url.query).get("activityuuid", [""])[0]
+                buttons = {b: {} for b in CAPS.get(activity, APPLE_TV)}
+                if activity not in CAPS:
+                    for key in ("Back", "Menu"):
+                        buttons[key] = {"deviceuuid": "player", "command": key.upper()}
+                data = {"buttons": buttons}
+            elif url.path == "/api/v1/devices":
+                data = [{"uuid": "player", "brand": "Apple", "model": "Apple TV AirPlay"}]
+            else:
+                data = ROOMS
+            self.reply(data)
+
+    def do_POST(self):
+        state = self.gate()
+        if state is None:
+            return
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        print(body, flush=True)
+        if body.get("button") in state["fail"]:
+            self.send_response(422)
+            self.end_headers()
+            return
+        if STATEFUL:
+            with LOCK:
+                if "au" in body and (room := room_of(body["au"])):
+                    PENDING.append((time.monotonic() + state["start-delay"], room, body["au"]))
+                elif body.get("button") == "ActivityOff":
+                    for room in ROOMS:
+                        if room["roomuuid"] == body.get("roomuuid"):
+                            room["currentactivityoff"] = True
+                            room.pop("currentactivityuuid", None)
+        self.reply({})
+
+    def reply(self, data):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(dict(st="success", co=200, da=data)).encode())
+
+
+ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

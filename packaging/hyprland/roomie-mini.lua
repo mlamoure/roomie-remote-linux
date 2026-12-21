@@ -19,7 +19,7 @@ local function layout(w)
     if not w.floating then
       hl.dispatch(hl.dsp.window.float({ window = target, action = "on" }))
     end
-    resize(378, 262)
+    resize(380, 208)
     hl.dispatch(hl.dsp.window.center({ window = target }))
   elseif w.title == "Roomie" and saved then
     previous[id] = nil

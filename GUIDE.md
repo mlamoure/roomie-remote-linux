@@ -19,15 +19,15 @@ The [Roomie API](https://roomieremote.com/support) uses plain HTTP. Keep it on a
 Open the downloaded file in your software center, or run these commands in the download folder with Flatpak installed.
 
 ```sh
-flatpak install --user "./roomie-linux-0.2.0-$(uname -m).flatpak"
+flatpak install --user "./roomie-linux-0.3.0-$(uname -m).flatpak"
 flatpak run io.github.mlamoure.RoomieLinux
 ```
 
 ### Find a controller
 
-On first launch the app listens for Roomie announcements for five seconds. It checks the rooms API on each candidate. Select a controller with the arrow keys or mouse, check its address and room count, then press **Enter** or **Connect**. The app remembers the address after a successful connection.
+On first launch the app opens a setup page and listens for Roomie announcements. Controllers appear under **Found on this network** as Roomie confirms them, each with its address and rooms. Choose one with the arrow keys or the mouse and press **Enter** or **Connect**. If yours isn't listed, type its hostname or IP address in **Or enter its address**, optionally followed by a port, such as `controller.local:47147` (no `http://` and no path). The app remembers the controller after a successful connection.
 
-Click the connection status or press **Ctrl+,** to change controllers. **Ctrl+R** searches again in the chooser. You can also enter a hostname or IP address, optionally followed by a port, such as `controller.local:47147`. Omit the URL scheme and path.
+To change controllers later, click the connection status in the header or press **Ctrl+,**. **Ctrl+R** listens again, and **Esc** returns to the remote.
 
 ### If your controller is missing
 
@@ -39,34 +39,90 @@ The Flatpak uses the Freedesktop 26.08 runtime and needs a network connection, a
 
 For a native build, set `ROOMIE_HOST` for one run or save the address in `$XDG_CONFIG_HOME/roomie-linux/controller` (normally `~/.config/roomie-linux/controller`). The environment variable takes priority.
 
+### Themes and window
+
+With an active Omarchy theme the app uses its colours and your monospace font, and follows theme changes live. Otherwise it follows your desktop's light or dark setting (through the XDG desktop portal, switching live) and uses your interface font. Without a portal that reports a preference it uses the dark theme. Set `ROOMIE_THEME=light` or `ROOMIE_THEME=dark` to choose one yourself.
+
+When the desktop leaves window decorations to the app (GNOME on Wayland), the header is the title bar: drag it to move the window, double-click it to maximize or restore, right-click it for the window menu, drag an edge to resize, and use the round close button on the right. Elsewhere the desktop draws its own title bar. Set `ROOMIE_DECORATIONS=client` to use the app's header everywhere.
+
+## Using the remote
+
+The left side lists your **rooms** (a filled dot means the room is on, with the running activity on the right) and the selected room's **activities**. On narrow windows the list is hidden: use **/** to switch rooms or start activities.
+
+- **Start an activity** by clicking it, with **Alt+1**–**9**, or from search. Starting powers its equipment on. While Roomie starts it, the remote shows **Starting** and its keys wait; they return when Roomie reports the activity running. If Roomie hasn't reported it after 45 seconds, the remote says so and the keys return. While a start is under way, no other activity starts in that room.
+- Starting the activity that is already on (a click, **Alt+1**–**9**) only tells you it is on, so a stray click or key doesn't restart it. **Shift+click** it in the list to run it again.
+- **Off** (top right) turns the room off, also while an activity is starting. It has no keyboard shortcut, on purpose.
+- When a room is off, the remote shows its activities as large tiles. A room without activities says so; set them up in Roomie.
+- Keys the running activity doesn't support are dimmed and do nothing. Back, Home, Menu, the playback keys and Mute show their keyboard shortcut in their corner; the arrows, OK, the volume keys and the row of extras don't. In **More**, the channel, Guide and Info keys show theirs. Hovering over a key for 0.7 seconds shows a tooltip with its shortcut.
+- The row under the main keys holds up to four extras the activity supports (such as channel, Guide and Info). **More** opens every other button the activity supports, in the groups Channel, Volume, Playback, Navigation, Numbers, Color and More (a group with nothing in it is left out). **Remote** or **Esc** returns.
+- After the controller accepts a press, the bottom line shows **Sent to** the room. If a press fails, the bottom line turns red and says why, until you dismiss it, the next press succeeds, or 10 seconds pass. When the controller couldn't be reached or answered with an error, it says the press **wasn't sent**; when it didn't answer within 5 seconds, it says the press **may not have been sent**, because the controller may still have acted on it.
+- Presses go out one at a time. If the controller is slow, up to four wait their turn; a press that waited more than 2 seconds is dropped instead of being sent late, and the bottom line says how many weren't sent.
+
+### When the controller is offline
+
+If the controller stops answering, or isn't reachable when the app starts (a laptop may start before its Wi-Fi), the remote shows **Can't reach the controller** with the time it stopped answering. It tries again every 5 seconds and counts down; **Retry now** tries at once and **Change controller** opens the setup page. The keys are paused and nothing waits to be sent: a press or start made as the connection drops is reported as not sent, and nothing is sent when the controller comes back. When the controller answers again, the remote returns by itself.
+
 ## Keyboard controls
 
-| Keys | Action |
+Press **?** in the app to see this table. Hover over a button for 0.7 seconds to see its action and shortcut.
+
+| Action | Keys |
 | --- | --- |
-| Ctrl K | Search rooms and activities. Use the arrows and Enter to choose. Selecting an activity starts it. |
-| Ctrl 1–9 | Select a room |
-| 1–9 | Start an activity in this room |
-| Arrow keys (← ↑ ↓ →) | Navigate the device |
-| Enter, Esc | Select, back |
-| Home, F | Home, menu |
-| Space, M | Play or pause, toggle mute |
-| + or − | Raise or lower volume |
-| T | Switch between full and compact views |
-| ? | Show keyboard help |
+| Move | Arrow keys, or H J K L |
+| Select | Enter |
+| Back | Esc or Backspace (Esc first closes the More panel) |
+| Home | Home, or Shift+Esc |
+| Menu | C, or the keyboard's Menu key |
+| Play or pause | Space |
+| Rewind, fast forward | R, F |
+| Previous, next track | P, N |
+| Volume down, up | − and + (also =); hold to repeat |
+| Mute | M |
+| Channel up, down | Page Up, Page Down; hold to repeat |
+| Guide, Info | G, I |
+| Channel digits | 0–9, when the activity supports them |
+| Switch room | Ctrl+1 to Ctrl+9 |
+| Start an activity | Alt+1 to Alt+9 |
+| Search rooms, activities and buttons | / or Ctrl+K |
+| Mini or full remote | T |
+| Choose controller | Ctrl+, |
+| Keyboard shortcuts | ? |
+| Quit | Ctrl+Q |
 
-Shortcuts apply while the window has focus. In a tiled window, the compositor determines the final size. The app polls the controller for activity changes. Whether a particular key works depends on Roomie's mapping for that activity.
+**Changed in 0.3.0:** the bare digits **1**–**9** no longer start activities (they send channel digits when the activity supports them; use **Alt+1**–**9** to start an activity), and **Menu** moved from **F** to **C** (**F** is now fast forward).
 
-## Floating Mini on Omarchy and Hyprland
+Turning a room off has no key, on purpose: use the **Off** button. Shortcuts apply while the window has focus and no dialog or text field is active. Held arrows, volume and channel keys, on the keyboard or with the mouse, send one press at once, then repeat about five times a second after a short delay, on X11 and Wayland alike; a repeat is skipped while the controller is still answering the previous one, so presses never pile up. Repeating stops for good after 8 seconds, and when the room or its activity changes, the controller goes offline, a dialog opens or the window loses focus; press again to continue. Every other key acts once per press, however long you hold it. Whether a key works depends on Roomie's mapping for the running activity: keys it does not support are dimmed.
+
+### Search
+
+Press **/** or **Ctrl+K**, or click the search field or the activity title. Rooms are listed first, so when a room matches, **Enter** on the top result only switches rooms. When no room matches, the top result can be an activity, and **Enter** starts it. Activities show **Start**, or **Show** when already on (it switches to that room without restarting it). Once you type, the buttons of the selected room's running activity are listed too, and **Enter** presses one. **Up** and **Down** choose, **Esc** closes.
+
+## Mini remote
 
 ![Mini remote with playback and volume controls](screenshots/compact.png)
 
-Press **T** or click **Mini** to switch layouts. On Wayland the compositor controls window size. To float Mini automatically with Hyprland 0.57 and its Lua configuration, copy [roomie-mini.lua](packaging/hyprland/roomie-mini.lua) to `~/.config/hypr/roomie-mini.lua`. Add this line once to `~/.config/hypr/hyprland.lua` and reload Hyprland.
+Press **T** or click **Mini** for a small 380 × 208 remote with the activity, playback and volume keys; **Full** returns. A failure shows in red in place of the room name, above the activity name.
+
+On desktops that stack windows (GNOME, KDE Plasma, X11 window managers) the window shrinks to Mini itself and **Full** restores its previous size; a maximized or fullscreen window keeps its size, and if you return to **Full** while it is maximized, unmaximizing it brings back the full-size window. Tiling compositors (Hyprland, Sway, niri, i3, river) decide window sizes themselves, so there the app keeps the tile and centers the Mini controls in it.
+
+### Floating Mini on Omarchy and Hyprland
+
+To float Mini automatically with Hyprland 0.57 and its Lua configuration, copy [roomie-mini.lua](packaging/hyprland/roomie-mini.lua) to `~/.config/hypr/roomie-mini.lua`. Add this line once to `~/.config/hypr/hyprland.lua` and reload Hyprland.
 
 ```lua
 dofile(os.getenv("HOME") .. "/.config/hypr/roomie-mini.lua")
 ```
 
-Mini centers a 378 × 262 floating remote. **Full** returns a tiled window to the tiling layout. Hyprland determines its slot. A previously floating window returns to its original position and size. Leave fullscreen before switching. Without the rule, Wayland keeps the existing window geometry and switches the controls in place.
+The rule keys off the window title "Roomie — Mini" and centers a 380 × 208 floating remote. **Full** returns a tiled window to the tiling layout; Hyprland determines its slot. A previously floating window returns to its original position and size. Leave fullscreen before switching.
+
+## What's new in 0.3.0
+
+- A redesigned window: one header with search, connection status and the Mini switch; rooms and activities side by side; keycap-style keys with their shortcuts; light and dark themes that follow your desktop.
+- **More** lists every other button the running activity supports, and search finds buttons too.
+- A setup page lists controllers as they are found. An unreachable controller no longer sends you back to setup: the remote waits and reconnects by itself.
+- Hold arrows, volume and channel keys to repeat. Starting an activity shows its progress.
+- Keyboard: **Alt+1**–**9** start activities (bare digits send channel digits), **C** is Menu, **Ctrl+Q** quits. See [Keyboard controls](#keyboard-controls).
+- Mini is 380 × 208 and resizes the window itself on stacking desktops.
 
 ## Build from source
 
@@ -78,6 +134,17 @@ ROOMIE_HOST=controller.local cargo run --locked
 ```
 
 The tests use a local mock server. To build an Arch package run `cd packaging/arch && makepkg` from a clean checkout. To build a Flatpak bundle with Docker, run `packaging/flatpak/build.sh aarch64` or `packaging/flatpak/build.sh x86_64`. Look in `target/flatpak/` for the result.
+
+The GUI tests run in a container with a headless compositor and no network. Build the Flatpak image once with `packaging/flatpak/build.sh x86_64`, then the test image with `docker build -t roomie-dev:x86_64 -f tests/Containerfile tests`. Build in it, then run the tests with no network:
+
+```sh
+docker run --rm -v "$PWD:/src" -w /src roomie-dev:x86_64 cargo build --locked
+mkdir -p target/evidence
+docker run --rm --network none -v "$PWD:/src" -v "$PWD/target/evidence:/evidence" -w /src \
+  -e ROOMIE_BIN=/src/target/debug/roomie-linux roomie-dev:x86_64 bash tests/desktop.sh
+```
+
+`tests/desktop.sh` drives the app in headless Sway against `tests/mock_controller.py` with a virtual keyboard and pointer, and leaves screenshots in `target/evidence/`. `tests/shots.sh` takes screenshots from a list of steps described at the top of the script; give settings as arguments before the steps, for example `bash tests/shots.sh SCENARIO=large ROOMIE_THEME=light shot:main`. `COMPOSITOR=labwc` runs a stacking desktop with client-side decorations instead of Sway.
 
 ## Check connectivity without operating equipment
 

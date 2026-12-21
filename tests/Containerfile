@@ -1,0 +1,11 @@
+# Dev and GUI-test image: the Flatpak build image plus lint tools, headless compositors (sway,
+# and labwc for client-side decorations), an X server with a window manager and xdotool (key
+# auto-repeat on X11), and fonts.
+FROM roomie-linux-flatpak:x86_64
+RUN rustup component add clippy rustfmt \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends sway labwc grim wtype dbus-daemon python3-pil \
+      xvfb x11-utils x11-xserver-utils xdotool openbox imagemagick \
+      mesa-vulkan-drivers fonts-dejavu-core fonts-inter fonts-jetbrains-mono git ripgrep \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -u 1000 tester

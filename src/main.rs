@@ -2,6 +2,8 @@ mod backend;
 mod icons;
 mod ui;
 
+use std::time::Duration;
+
 use gpui::{
     App, AppContext as _, Bounds, TaskExt, WindowBounds, WindowDecorations, WindowOptions, px, size,
 };
@@ -40,19 +42,52 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(792.0), px(650.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_decorations: Some(WindowDecorations::Server),
-            app_id: Some("io.github.mlamoure.RoomieLinux".into()),
-            ..TitleBar::window_options()
-        };
-        cx.open_window(options, |window, cx| {
-            window.set_window_title("Roomie");
-            let remote = cx.new(|cx| ui::Remote::new(window, cx));
-            cx.new(|cx| Root::new(remote, window, cx))
+        // Ask the desktop for its colour scheme and fonts, and give it a moment before the
+        // first frame so a light desktop does not flash dark. A slow or broken portal (one that
+        // only answers after D-Bus times out) must not hold the window: the theme follows later.
+        // Fonts come from kdeglobals and fontconfig in their own task, never behind the portal.
+        let fonts = cx.text_system().all_font_names();
+        let executor = cx.background_executor().clone();
+        let installed = fonts.clone();
+        executor
+            .spawn(async move { ui::probe_fonts(&installed) })
+            .detach();
+        executor.spawn(ui::probe(fonts)).detach();
+        cx.spawn(async move |cx| {
+            for _ in 0..30 {
+                if ui::probed() {
+                    break;
+                }
+                executor.timer(Duration::from_millis(10)).await;
+            }
+            cx.update(open_window)
         })
-        .detach_and_log_err(cx);
+        .detach();
         cx.activate(true);
     });
+}
+
+fn open_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(840.0), px(680.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // Compositors that ignore the request (GNOME) leave decorations to the app; the header
+        // then acts as the title bar (ui/window.rs). ROOMIE_DECORATIONS=client asks for that
+        // everywhere (for people who prefer it, and to test it on a compositor that would draw).
+        window_decorations: Some(
+            if std::env::var("ROOMIE_DECORATIONS").is_ok_and(|value| value == "client") {
+                WindowDecorations::Client
+            } else {
+                WindowDecorations::Server
+            },
+        ),
+        app_id: Some("io.github.mlamoure.RoomieLinux".into()),
+        ..TitleBar::window_options()
+    };
+    cx.open_window(options, |window, cx| {
+        window.set_window_title("Roomie");
+        let remote = cx.new(|cx| ui::Remote::new(window, cx));
+        cx.new(|cx| Root::new(remote, window, cx))
+    })
+    .detach_and_log_err(cx);
 }

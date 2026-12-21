@@ -1,6 +1,6 @@
 [package]
 name = "roomie-linux"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -17,6 +17,9 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
+# Already built by GPUI for the portal; read directly to tell "no portal" (dark) from "light".
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+jiff = "0.2"
 
 [profile.dev]
 debug = 0

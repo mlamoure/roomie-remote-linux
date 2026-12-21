@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{candidate, listen, verify_candidates};
+use super::{Found, candidate, listen, verify_as_heard};
 
 #[test]
 fn ignores_empty_packets_and_unsuitable_beacon_sources() {
@@ -23,18 +23,76 @@ fn ignores_empty_packets_and_unsuitable_beacon_sources() {
     assert_eq!(candidate(1, roomie), Some(Ipv4Addr::new(192, 168, 10, 10)));
 }
 
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
 #[test]
-fn returns_only_verified_senders_in_address_order() {
+fn reports_only_verified_senders_with_their_room_names() {
     let first = Ipv4Addr::new(192, 168, 10, 10);
     let second = Ipv4Addr::new(192, 168, 10, 12);
     let unrelated = Ipv4Addr::new(192, 168, 10, 11);
-    let candidates = BTreeSet::from([second, unrelated, first, first]);
-    let results = verify_candidates(candidates, |address| match address {
-        ip if ip == first => Ok(2),
-        ip if ip == second => Ok(0),
-        _ => anyhow::bail!("Unrelated service"),
-    });
-    assert_eq!(results, [(first.to_string(), 2), (second.to_string(), 0)]);
+    let mut found = Vec::new();
+    verify_as_heard(
+        |heard| {
+            for ip in [second, unrelated, first] {
+                heard(ip);
+            }
+            Ok(())
+        },
+        |address| match address {
+            ip if ip == first => Ok(names(&["Room A", "Room B"])),
+            ip if ip == second => Ok(Vec::new()),
+            _ => anyhow::bail!("Unrelated service"),
+        },
+        |controller| found.push(controller),
+    )
+    .unwrap();
+    found.sort_by_key(|controller| controller.host.clone());
+    assert_eq!(
+        found,
+        [
+            Found {
+                host: first.to_string(),
+                rooms: names(&["Room A", "Room B"])
+            },
+            Found {
+                host: second.to_string(),
+                rooms: Vec::new()
+            },
+        ]
+    );
+}
+
+#[test]
+fn reports_a_controller_while_still_listening() {
+    let (reported, wait) = mpsc::channel();
+    let mut found = Vec::new();
+    verify_as_heard(
+        move |heard| {
+            heard(Ipv4Addr::new(192, 168, 10, 10));
+            // The listener only finishes once the first controller was reported.
+            wait.recv_timeout(Duration::from_secs(5))
+                .map_err(|_| anyhow::anyhow!("not reported while listening"))
+        },
+        |_| Ok(names(&["Room A"])),
+        |controller| {
+            found.push(controller);
+            reported.send(()).ok();
+        },
+    )
+    .unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+#[test]
+fn listener_errors_are_returned() {
+    let result = verify_as_heard(
+        |_| anyhow::bail!("socket failed"),
+        |_| Ok(Vec::new()),
+        |_| {},
+    );
+    assert!(result.is_err());
 }
 
 #[test]
@@ -44,9 +102,10 @@ fn loopback_listener_times_out_without_usable_beacons() {
     sender
         .send_to(b"beacon", listener.local_addr().unwrap())
         .unwrap();
-    assert!(
-        listen(&listener, Duration::from_millis(20))
-            .unwrap()
-            .is_empty()
-    );
+    let mut heard = Vec::new();
+    listen(&listener, Duration::from_millis(20), &mut |ip| {
+        heard.push(ip)
+    })
+    .unwrap();
+    assert!(heard.is_empty());
 }
