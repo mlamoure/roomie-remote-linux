@@ -1,8 +1,8 @@
 # From the Roomie Linux source checkout:
 #   cd packaging/arch && makepkg
 pkgname=roomie-linux
-pkgver=0.1.0
-pkgrel=2
+pkgver=0.2.0
+pkgrel=1
 pkgdesc='A desktop remote for devices on your local network'
 arch=('x86_64' 'aarch64')
 license=('MIT')

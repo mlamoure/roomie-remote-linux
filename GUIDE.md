@@ -19,7 +19,7 @@ The [Roomie API](https://roomieremote.com/support) uses plain HTTP. Keep it on a
 Open the downloaded file in your software center, or run these commands in the download folder with Flatpak installed.
 
 ```sh
-flatpak install --user "./roomie-linux-0.1.0-$(uname -m).flatpak"
+flatpak install --user "./roomie-linux-0.2.0-$(uname -m).flatpak"
 flatpak run io.github.mlamoure.RoomieLinux
 ```
 
