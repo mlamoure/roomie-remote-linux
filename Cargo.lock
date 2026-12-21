@@ -5274,13 +5274,15 @@ dependencies = [
 
 [[package]]
 name = "roomie-linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "ashpd",
  "async-channel",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
+ "jiff 0.2.46",
  "reqwest",
  "serde",
  "serde_json",

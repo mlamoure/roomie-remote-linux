@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,28 @@ const BEACON_PORT: u16 = 47148;
 const LISTEN_WINDOW: Duration = Duration::from_secs(5);
 const MAX_CANDIDATES: usize = 8;
 
+/// A controller that answered the rooms API, with its room names in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub host: String,
+    pub rooms: Vec<String>,
+}
+
 /// Listen for Roomie beacons, then confirm their senders via the rooms API.
 pub fn discover() -> Result<Vec<(String, usize)>> {
+    let mut found = Vec::new();
+    stream(|controller| found.push(controller))?;
+    found.sort_by_key(|controller| controller.host.parse::<Ipv4Addr>().ok());
+    Ok(found
+        .into_iter()
+        .map(|controller| (controller.host, controller.rooms.len()))
+        .collect())
+}
+
+/// Listen for Roomie beacons for the discovery window and report each sender
+/// as soon as it answers the rooms API, while still listening. Returns when
+/// the window has closed and every candidate has answered or timed out.
+pub fn stream(found: impl FnMut(Found)) -> Result<()> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("Could not open the discovery socket")?;
     socket
@@ -30,17 +51,30 @@ pub fn discover() -> Result<Vec<(String, usize)>> {
     socket
         .join_multicast_v4(&GROUP, &Ipv4Addr::UNSPECIFIED)
         .context("Could not join the Roomie multicast group")?;
+    let socket: UdpSocket = socket.into();
 
-    let candidates = listen(&socket.into(), LISTEN_WINDOW)?;
-    Ok(verify_candidates(candidates, |ip| verify(&ip.to_string())))
+    verify_as_heard(
+        |heard| listen(&socket, LISTEN_WINDOW, heard),
+        |ip| room_names(&ip.to_string()),
+        found,
+    )
 }
 
 /// Check whether a configured controller answers the Roomie rooms API.
 pub fn verify(host: &str) -> Result<usize> {
-    Ok(Client::new(host)?.rooms()?.len())
+    Ok(room_names(host)?.len())
 }
 
-fn listen(socket: &UdpSocket, time_limit: Duration) -> Result<BTreeSet<Ipv4Addr>> {
+fn room_names(host: &str) -> Result<Vec<String>> {
+    Ok(Client::new(host)?
+        .rooms()?
+        .into_iter()
+        .map(|room| room.name)
+        .collect())
+}
+
+/// Report each new beacon source once, up to `MAX_CANDIDATES`.
+fn listen(socket: &UdpSocket, time_limit: Duration, heard: &mut dyn FnMut(Ipv4Addr)) -> Result<()> {
     let deadline = Instant::now() + time_limit;
     let mut candidates = BTreeSet::new();
     let mut datagram = [0; 1];
@@ -55,8 +89,10 @@ fn listen(socket: &UdpSocket, time_limit: Duration) -> Result<BTreeSet<Ipv4Addr>
             .context("Could not set the discovery socket timeout")?;
         match socket.recv_from(&mut datagram) {
             Ok((size, source)) => {
-                if let Some(ip) = candidate(size, source) {
-                    candidates.insert(ip);
+                if let Some(ip) = candidate(size, source)
+                    && candidates.insert(ip)
+                {
+                    heard(ip);
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
@@ -66,7 +102,7 @@ fn listen(socket: &UdpSocket, time_limit: Duration) -> Result<BTreeSet<Ipv4Addr>
             Err(error) => return Err(error).context("Could not receive Roomie beacons"),
         }
     }
-    Ok(candidates)
+    Ok(())
 }
 
 fn candidate(size: usize, source: SocketAddr) -> Option<Ipv4Addr> {
@@ -88,22 +124,37 @@ fn candidate(size: usize, source: SocketAddr) -> Option<Ipv4Addr> {
     Some(ip)
 }
 
-fn verify_candidates(
-    candidates: BTreeSet<Ipv4Addr>,
-    room_count: impl Fn(Ipv4Addr) -> Result<usize> + Sync,
-) -> Vec<(String, usize)> {
-    // Each candidate has its own controller timeout. Running them together
-    // bounds the wait even when none of the senders answers.
+fn verify_as_heard(
+    listen: impl FnOnce(&mut dyn FnMut(Ipv4Addr)) -> Result<()> + Send,
+    room_names: impl Fn(Ipv4Addr) -> Result<Vec<String>> + Sync,
+    mut found: impl FnMut(Found),
+) -> Result<()> {
+    // Each candidate has its own controller timeout. Verifying them while
+    // still listening bounds the wait even when none of the senders answers.
     thread::scope(|scope| {
-        let room_count = &room_count;
-        let probes: Vec<_> = candidates
-            .into_iter()
-            .map(|ip| scope.spawn(move || room_count(ip).ok().map(|count| (ip.to_string(), count))))
-            .collect();
-        probes
-            .into_iter()
-            .filter_map(|probe| probe.join().ok().flatten())
-            .collect()
+        let (tx, rx) = mpsc::channel();
+        let room_names = &room_names;
+        let listener = scope.spawn(move || {
+            listen(&mut |ip| {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    if let Ok(rooms) = room_names(ip) {
+                        tx.send(Found {
+                            host: ip.to_string(),
+                            rooms,
+                        })
+                        .ok();
+                    }
+                });
+            })
+        });
+        // Ends once the listener and every verifier have dropped their sender.
+        for controller in rx {
+            found(controller);
+        }
+        listener
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Discovery stopped unexpectedly")))
     })
 }
 

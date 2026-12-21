@@ -1,126 +1,225 @@
 #!/bin/bash
-# Run in an isolated Sway test container with no external network and a writable /evidence.
+# GUI test: headless Sway, the synthetic mock on 127.0.0.1 and the app, driven by a virtual keyboard
+# and pointer. Run it in the dev or test container with no network (NET=none) and a writable
+# /evidence; screenshots, the mock's requests and the app log land there.
+# Covers: first-run connect, a keyboard and a pointer press reaching the mock, search, a bare digit
+# not starting an activity, Alt+digit starting one (and not again, nor the running one), a held key
+# acting once, a double-click on a search result not clicking through, hold-to-repeat (keyboard
+# and pointer), tooltip timing, Mini, and the local-icon fallbacks.
 set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+bin=${ROOMIE_BIN:-/app/roomie-linux}
+log=/evidence/requests.txt
 export XDG_RUNTIME_DIR=$(mktemp -d) WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
-export ROOMIE_HOST=127.0.0.1:47147
-printf 'output * mode 820x700\ndefault_border none\n' > /tmp/sway.conf
-sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
-sleep 1
+export POINTER_EXTENT=840x680
+
+# Polls a command until it succeeds (10 s at most), so the test waits for state, not for time.
+wait_for() {
+  local what=$1; shift
+  for _ in $(seq 100); do "$@" && return 0; sleep 0.1; done
+  echo "timed out: $what"; cat /evidence/app.log; cat "$log"; exit 1
+}
+sent() { grep -q "$1" "$log"; }
+count() { grep -c "$1" "$log" || true; }
+at_least() { test "$(count "$1")" -ge "$2"; }
+# True when the screen pixel at X,Y has the colour R,G,B.
+pixel_is() {
+  grim /tmp/probe.png
+  python3 -c "from PIL import Image; import sys; a=list(map(int,sys.argv[1:]));
+sys.exit(Image.open('/tmp/probe.png').convert('RGB').getpixel((a[0],a[1]))!=tuple(a[2:]))" "$@"
+}
+port_open() { python3 -c "import socket; socket.create_connection(('127.0.0.1', 47147), 1)" 2>/dev/null; }
+
+printf 'output * mode 840x680\ndefault_border none\n' > "$XDG_RUNTIME_DIR/sway.conf"
+sway -c "$XDG_RUNTIME_DIR/sway.conf" >/evidence/sway.log 2>&1 &
 export WAYLAND_DISPLAY=wayland-1
-if [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then cat /tmp/sway.log; exit 1; fi
-wtype -s 60000 "" &
-python3 -u - <<'PY' >/evidence/requests.txt &
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
+wait_for "sway" test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+# What a Sway session tells its apps: the app treats it as a tiling compositor.
+export XDG_CURRENT_DESKTOP=sway
+wtype -s 600000 "" &  # a virtual keyboard keeps the seat's keyboard capability alive
+python3 -u "$here/mock_controller.py" default >"$log" &
+mock=$!
+wait_for "mock" port_open
+ROOMIE_HOST=127.0.0.1:47147 "$bin" --check
 
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        activities = [{"name": name, "activityuuid": str(i)} for i, name in
-                      enumerate(["Watch Plex", "Watch Netflix", "Watch TV"])]
-        activities[0]["ic"] = "logo-appletv"
-        activities[1]["ic"] = "logo-netflix"
-        activities[2]["ic"] = "ch-abc"
-        data = [{"roomname": "Living Room", "roomuuid": "R1", "currentactivityuuid": "0",
-                 "currentactivityoff": False, "activities": activities},
-                {"roomname": "Studio", "roomuuid": "R2", "activities": []}]
-        if "capabilities" in self.path:
-            data = {"buttons": dict.fromkeys(("Left Right Up Down Select PlayPause Back Home Menu "
-                                            "VolumeUp VolumeDown VolumeMuteToggle PreviousTrack "
-                                            "NextTrack Rewind FastForward").split(), {})}
-            for key in ("Back", "Menu"):
-                data["buttons"][key] = {"deviceuuid": "player", "command": key.upper()}
-        elif self.path == "/api/v1/devices":
-            data = [{"uuid": "player", "brand": "Apple", "model": "Apple TV AirPlay"}]
-        self.reply(data)
-
-    def do_POST(self):
-        print(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        self.reply({})
-
-    def reply(self, data):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(json.dumps(dict(st="success", co=200, da=data)).encode())
-
-HTTPServer(("127.0.0.1", 47147), Handler).serve_forever()
-PY
-sleep 0.5
-/app/roomie-linux --check
-unset ROOMIE_HOST
-export XDG_CONFIG_HOME=/tmp/test-config
-mkdir -p "$XDG_CONFIG_HOME/roomie-linux/icons"
-python3 - <<'PYICON'
-from PIL import Image
-Image.new("RGB", (32, 32), (19, 234, 97)).save("/tmp/test-config/roomie-linux/icons/ch-abc.png")
-PYICON
+# A fresh home: no saved controller (first run), Inter as the desktop font (stable pixel positions),
+# and two local icon overrides: a valid PNG for "ch-abc" and a corrupt one for "logo-netflix".
+export HOME=$(mktemp -d)
+export XDG_CONFIG_HOME=$HOME/.config
+mkdir -p "$XDG_CONFIG_HOME/roomie-linux/icons" "$XDG_CONFIG_HOME/fontconfig"
+echo '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><alias><family>sans-serif</family><prefer><family>Inter</family></prefer></alias></fontconfig>' \
+  > "$XDG_CONFIG_HOME/fontconfig/fonts.conf"
+python3 -c "from PIL import Image; Image.new('RGB', (32, 32), (19, 234, 97)).save('$XDG_CONFIG_HOME/roomie-linux/icons/ch-abc.png')"
 echo broken > "$XDG_CONFIG_HOME/roomie-linux/icons/logo-netflix.png"
-/app/roomie-linux &
+
+"$bin" >/evidence/app.log 2>&1 &
 pid=$!
-sleep 4
-kill -0 "$pid"
+coproc PTR { python3 -u "$here/pointer.py" --stdin; }
+pointer() { echo "$*" >&"${PTR[1]}"; read -r _ <&"${PTR[0]}"; }
+pointer move 835 675
+
+# First run: the setup page has the address field focused. Type the mock's address and connect.
+wait_for "setup page" pixel_is 199 101 152 188 223  # the logo tile's mark
 grim /evidence/setup.png
 wtype "127.0.0.1:47147"
-sleep 0.3
 wtype -k Return
-sleep 1
-grep -Fxq 127.0.0.1:47147 "$XDG_CONFIG_HOME/roomie-linux/controller"
-/app/roomie-linux --check
+wait_for "saved controller" grep -sFxq 127.0.0.1:47147 "$XDG_CONFIG_HOME/roomie-linux/controller"
+wait_for "remote panel" pixel_is 552 252 152 188 223  # the accent OK key
+sleep 0.3
 grim /evidence/full.png
-wtype -k Escape
-sleep 0.3
-# A virtual pointer gives the headless seat mouse capabilities.
-python3 "$(dirname "$0")/pointer.py"
-sleep 0.3
+"$bin" --check
+
+# A keyboard press reaches the controller.
 wtype -k Left
+wait_for "Left from the keyboard" sent "'button': 'Left'"
+
+# Tooltips wait 0.7 s, then stay until the pointer leaves. Hover Back without pressing it.
+pointer move 421 381
+sleep 0.2
+grim /evidence/full-early.png
+sleep 0.75
+grim /evidence/full-hint.png
+pointer move 835 675
 sleep 0.3
-wtype -M ctrl -k k -m ctrl
-sleep 0.4
-wtype 'netflix'
+grim /evidence/full-away.png
+# A pointer press reaches the controller. The mock's Apple TV takes Back as its Menu command,
+# which the capabilities resolve (as Roomie does), so the request names Menu.
+pointer move 421 381
+pointer click
+wait_for "Back from the pointer" at_least "'button': 'Menu'" 1
+
+# Search: "/" opens it, a button is found by its label, Enter presses it.
+wtype -k slash
+sleep 0.3
+wtype "menu"
 sleep 0.4
 grim /evidence/search.png
 wtype -k Return
+wait_for "Menu from search" at_least "'button': 'Menu'" 2
+
+# A bare digit never starts an activity (and this activity takes no digits). Mute follows as a
+# marker: requests are sent in order, so anything the digit sent would already be logged.
+wtype 2
+wtype m
+wait_for "Mute" sent "'button': 'VolumeMuteToggle'"
+! sent "'au'" || { echo "a bare digit started an activity"; exit 1; }
+! sent "Digit" || { echo "a digit went to an activity without digits"; exit 1; }
+
+# Holding a key that does not repeat acts once, however long it is held.
+before=$(count "'button': 'VolumeMuteToggle'")
+wtype -P m -s 1500 -p m
+wtype -k Left
+wait_for "Left after held M" at_least "'button': 'Left'" 2
+test "$(count "'button': 'VolumeMuteToggle'")" -eq $((before + 1)) || { echo "held M muted more than once"; exit 1; }
+
+# A double-click on a search result runs it once; the second click must not land on the Up key
+# under the closed dialog.
+ups=$(count "'button': 'Up'")
+mutes=$(count "'button': 'VolumeMuteToggle'")
+wtype -k slash
+sleep 0.3
+wtype "mute"
+sleep 0.4
+pointer move 552 169
+pointer dblclick
+wtype -k Left
+wait_for "Left after the double-click" at_least "'button': 'Left'" 3
+test "$(count "'button': 'VolumeMuteToggle'")" -eq $((mutes + 1)) || { echo "search result not run once"; exit 1; }
+test "$(count "'button': 'Up'")" -eq "$ups" || { echo "double-click clicked through"; exit 1; }
+pointer move 835 675
+
+# Hold to repeat: holding + (keyboard) and the + key (pointer) each send more than one tap.
+before=$(count "'button': 'VolumeUp'")
+wtype -P plus -s 1500 -p plus
+wait_for "keyboard repeat" at_least "'button': 'VolumeUp'" $((before + 3))
+before=$(count "'button': 'VolumeUp'")
+pointer move 563 494
+pointer press
+sleep 1.2
+pointer release
+wait_for "pointer repeat" at_least "'button': 'VolumeUp'" $((before + 3))
 sleep 0.5
-wtype 't'
+after=$(count "'button': 'VolumeUp'")
 sleep 0.5
+test "$(count "'button': 'VolumeUp'")" -eq "$after" || { echo "taps after release"; exit 1; }
+pointer move 835 675
+
+# Mini fills the tile it was given (Sway tiles) with the controls centred; hover Play/Pause.
+wtype t
+wait_for "Mini" pixel_is 380 359 152 188 223  # the accent Play/Pause pill
+sleep 0.3
 grim /evidence/mini.png
-python3 "$(dirname "$0")/pointer.py" mini
-# Without a compositor rule, Mini must fill the original tile.
+pointer move 420 359
+sleep 0.2
+grim /evidence/mini-early.png
+sleep 0.75
+grim /evidence/mini-hint.png
+pointer move 835 675
+sleep 0.3
+grim /evidence/mini-away.png
+wtype t
+wait_for "Full" pixel_is 552 252 152 188 223
+
+# Alt+1 does not re-run the activity that is already on. Alt+2 starts the second activity, once:
+# the mock never reports it running, so a second Alt+2 (or any start) waits for the first.
+wtype -M alt -k 1 -m alt
+wtype -M alt -k 2 -m alt
+wait_for "Alt+2 start" sent "'au': '1'"
+wtype -M alt -k 2 -m alt
+wtype -M alt -k 3 -m alt
+sleep 0.5
+test "$(count "'au'")" -eq 1 || { echo "a second start went out"; exit 1; }
+
 python3 - <<'PYTEST'
 from PIL import Image, ImageChops
-full = Image.open("/evidence/full.png")
-mini = Image.open("/evidence/mini.png")
-# Compare the area beside each button, excluding the pointer and hover fill.
-for mode, baseline, bounds in [("full", full, (445, 425, 555, 441)),
-                               ("mini", mini, (430, 165, 590, 190))]:
+full = Image.open("/evidence/full.png").convert("RGB")
+mini = Image.open("/evidence/mini.png").convert("RGB")
+
+# The tooltip appears below and right of the pointer, over the gap under the key row.
+for mode, baseline, bounds in [("full", full, (490, 404, 590, 416)),
+                               ("mini", mini, (440, 381, 540, 389))]:
     def difference(stage):
-        frame = Image.open(f"/evidence/{mode}-{stage}.png")
-        delta = ImageChops.difference(frame.crop(bounds).convert("RGB"),
-                                      baseline.crop(bounds).convert("RGB"))
+        frame = Image.open(f"/evidence/{mode}-{stage}.png").convert("RGB")
+        delta = ImageChops.difference(frame.crop(bounds), baseline.crop(bounds))
         return sum(max(pixel) > 30 for pixel in delta.getdata())
 
     assert difference("early") < 50, f"{mode} tooltip appeared immediately"
-    assert difference("hint") > 500, f"{mode} tooltip missing after hover"
+    assert difference("hint") > 300, f"{mode} tooltip missing after hover"
     assert difference("away") < 50, f"{mode} tooltip stayed after leaving"
 
-# The mock deliberately names the Apple TV activity "Watch Plex".
 def contains(image, bounds, color):
-    return any(pixel[:3] == color for pixel in image.crop(bounds).getdata())
+    return any(pixel == color for pixel in image.crop(bounds).getdata())
 
-for image, bounds in [(full, (310, 80, 360, 130)), (full, (20, 285, 55, 320)),
-                      (mini, (14, 55, 62, 106))]:
-    assert contains(image, bounds, (25, 31, 48)), "missing embedded TV icon"
-assert contains(full, (20, 325, 55, 360), (172, 23, 48)), "missing corrupt PNG fallback"
-assert contains(full, (20, 365, 55, 405), (19, 234, 97)), "missing local PNG"
-assert full.size == mini.size
-assert mini.getpixel((700, 480))[:3] != (0, 0, 0)
-assert full.tobytes() != mini.tobytes()
+# The mock names the Apple TV activity "Watch Plex": its embedded artwork shows in the title, the
+# sidebar and Mini. "Watch Netflix" falls back from the corrupt PNG; "Watch TV" uses the local PNG.
+for image, bounds in [(full, (292, 66, 336, 110)), (full, (14, 203, 46, 235)),
+                      (mini, (158, 286, 202, 330))]:
+    assert contains(image, bounds, (25, 31, 48)), "missing embedded Apple TV icon"
+assert contains(full, (14, 245, 46, 277), (172, 23, 48)), "missing corrupt PNG fallback"
+assert contains(full, (14, 287, 46, 319), (19, 234, 97)), "missing local PNG"
+assert full.size == mini.size and full.tobytes() != mini.tobytes()
 PYTEST
-wtype 't'
-sleep 0.5
+
 kill -0 "$pid"
-cat /evidence/requests.txt
-grep -q "'button': 'Left'" /evidence/requests.txt
-grep -q "'au': '1'" /evidence/requests.txt
-test "$(wc -l < /evidence/requests.txt)" -eq 4
-test "$(grep -c "'button': 'Menu'" /evidence/requests.txt)" -eq 2
-kill "$pid"
+cat "$log"
+kill "$pid" "$mock"
+wait "$mock" 2>/dev/null || true
+
+# X11: GPUI reports every auto-repeat there as a fresh key press (often as a release and press
+# pair). Held keys must still act once, and only the repeatable ones repeat. Needs Xvfb, openbox
+# and xdotool (tests/Containerfile).
+if command -v Xvfb >/dev/null; then
+  c() { grep -c "$1" /evidence/requests.txt || true; }
+  export -f c
+  bash "$here/shots.sh" COMPOSITOR=x11 SIZE=840x680 \
+    hold:m:1.5 sh:'test "$(c VolumeMuteToggle)" -eq 1 || { echo "X11: held M muted $(c VolumeMuteToggle) times"; exit 1; }' \
+    key:m key:m sh:'test "$(c VolumeMuteToggle)" -eq 3 || { echo "X11: separate M taps lost"; exit 1; }' \
+    hold:plus:1.5 sh:'test "$(c VolumeUp)" -ge 4 || { echo "X11: held + did not repeat"; exit 1; }' \
+    wait:0.8 sh:'n=$(c VolumeUp); sleep 0.6; test "$(c VolumeUp)" -eq "$n" || { echo "X11: taps after release"; exit 1; }' \
+    hold:t:1.5 shot:x11-mini sh:'xdotool search --name "Roomie.*Mini" >/dev/null || { echo "X11: held T did not end in Mini"; exit 1; }' \
+    hold:alt+2:1.5 sh:'test "$(c ".au.:")" -eq 1 || { echo "X11: held Alt+2 started $(c ".au.:") times"; exit 1; }'
+  echo "desktop.sh: X11 checks passed"
+else
+  echo "desktop.sh: X11 checks skipped (no Xvfb in this image)"
+fi
+echo "desktop.sh: all checks passed"
