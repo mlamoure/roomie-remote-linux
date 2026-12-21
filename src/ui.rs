@@ -1,6 +1,6 @@
 use gpui::prelude::FluentBuilder;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -8,9 +8,11 @@ use std::{
 use async_channel::Sender;
 use gpui::*;
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use roomie_linux::{Activity, Room};
+use gpui_component::tooltip::Tooltip;
+use roomie_linux::{Activity, Controls, Room};
 
-use crate::backend::{Command, Update, connect};
+use crate::backend::{Command, Update, config_path, connect};
+use crate::icons::{Icon, Icons};
 
 #[derive(Clone, Copy, PartialEq)]
 struct Palette {
@@ -85,7 +87,7 @@ pub struct Remote {
     tx: Sender<Command>,
     rooms: Vec<Room>,
     room_id: Option<String>,
-    capabilities: HashMap<String, HashSet<String>>,
+    capabilities: HashMap<String, Controls>,
     online: bool,
     connected_once: bool,
     compact: bool,
@@ -102,6 +104,7 @@ pub struct Remote {
     discovering: bool,
     connecting: bool,
     search_scroll: ScrollHandle,
+    icons: Icons,
     colors: Palette,
     feedback: String,
     feedback_until: Option<Instant>,
@@ -266,6 +269,12 @@ impl Remote {
             discovering: false,
             connecting: false,
             search_scroll: ScrollHandle::new(),
+            icons: Icons::load(
+                config_path()
+                    .ok()
+                    .map(|p| p.with_file_name("icons"))
+                    .as_deref(),
+            ),
             colors: Palette::load(),
             feedback: String::new(),
             feedback_until: None,
@@ -290,7 +299,7 @@ impl Remote {
                 .current
                 .as_ref()
                 .and_then(|id| self.capabilities.get(id))
-                .is_none_or(|set| set.contains(button))
+                .is_none_or(|set| set.buttons.contains(button))
     }
 
     fn notice(&mut self, message: String) {
@@ -331,6 +340,11 @@ impl Remote {
                 if let Some(room) = self.room().filter(|room| {
                     self.online && room.current.is_some() && self.supports(room, button)
                 }) {
+                    let button = room
+                        .current
+                        .as_ref()
+                        .and_then(|id| self.capabilities.get(id))
+                        .map_or(button, |controls| controls.resolve(button));
                     self.send(Command::Press(room.id.clone(), button.into()));
                 }
             }
@@ -551,21 +565,13 @@ impl Remote {
                 "t" => Intent::Compact,
                 "?" => Intent::Help,
                 "/" if key.modifiers.shift => Intent::Help,
-                name => Intent::Press(match name {
-                    "left" | "h" => "Left",
-                    "down" | "j" => "Down",
-                    "up" | "k" => "Up",
-                    "right" | "l" => "Right",
-                    "enter" => "Select",
-                    "escape" => "Back",
-                    "home" => "Home",
-                    "f" => "Menu",
-                    "space" => "PlayPause",
-                    "m" => "VolumeMuteToggle",
-                    "+" | "=" => "VolumeUp",
-                    "-" => "VolumeDown",
-                    _ => return,
-                }),
+                name => {
+                    let Some(binding) = REMOTE_KEYS.iter().find(|key| key.inputs.contains(&name))
+                    else {
+                        return;
+                    };
+                    Intent::Press(binding.button)
+                }
             }
         };
         if event.is_held {
@@ -576,7 +582,97 @@ impl Remote {
     }
 }
 
+// Shortcut hints and keyboard dispatch share the same button definitions.
+struct RemoteKey {
+    button: &'static str,
+    label: &'static str,
+    inputs: &'static [&'static str],
+    shortcut: &'static str,
+}
+
+const fn key(
+    button: &'static str,
+    label: &'static str,
+    inputs: &'static [&'static str],
+    shortcut: &'static str,
+) -> RemoteKey {
+    RemoteKey {
+        button,
+        label,
+        inputs,
+        shortcut,
+    }
+}
+
+const REMOTE_KEYS: &[RemoteKey] = &[
+    key("Left", "Move left", &["left", "h"], "← or H"),
+    key("Down", "Move down", &["down", "j"], "↓ or J"),
+    key("Up", "Move up", &["up", "k"], "↑ or K"),
+    key("Right", "Move right", &["right", "l"], "→ or L"),
+    key("Select", "Select", &["enter"], "Enter"),
+    key("Back", "Go back", &["escape"], "Esc"),
+    key("Home", "Go home", &["home"], "Home"),
+    key("Menu", "Open menu", &["f"], "F"),
+    key("PlayPause", "Play or pause", &["space"], "Space"),
+    key("VolumeMuteToggle", "Mute or unmute", &["m"], "M"),
+    key("VolumeUp", "Volume up", &["+", "="], "+ or ="),
+    key("VolumeDown", "Volume down", &["-"], "−"),
+    key("PreviousTrack", "Previous track", &[], "Click only"),
+    key("Rewind", "Rewind", &[], "Click only"),
+    key("FastForward", "Fast forward", &[], "Click only"),
+    key("NextTrack", "Next track", &[], "Click only"),
+    key("ActivityOff", "Turn off this room", &[], "Click only"),
+];
+
+fn button_hint(button: &str, available: bool) -> String {
+    let Some(key) = REMOTE_KEYS.iter().find(|key| key.button == button) else {
+        return button.to_owned();
+    };
+    let hint = if available {
+        key.shortcut
+    } else {
+        "Unavailable for this activity"
+    };
+    format!("{}  ·  {hint}", key.label)
+}
+
+fn with_hint(button: Stateful<Div>, text: String) -> Stateful<Div> {
+    button
+        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+        .tooltip_show_delay(Duration::from_millis(700))
+}
+
 impl Remote {
+    fn hint(&self, intent: &Intent) -> String {
+        match intent {
+            Intent::Press(button) => button_hint(button, true),
+            Intent::Room(_) | Intent::Start(_, _) if self.overlay == Some(Overlay::Search) => {
+                "Choose with ↑ or ↓, then Enter".into()
+            }
+            Intent::Room(id) => match self.rooms.iter().take(9).position(|room| room.id == *id) {
+                Some(i) => format!("Switch room  ·  Ctrl+{}", i + 1),
+                None => "Find room  ·  Ctrl+K".into(),
+            },
+            Intent::Start(_, id) => match self
+                .room()
+                .and_then(|room| room.activities.iter().take(9).position(|a| a.id == *id))
+            {
+                Some(i) => format!("Start activity  ·  {}", i + 1),
+                None => "Find activity  ·  Ctrl+K".into(),
+            },
+            Intent::Refresh => "Refresh rooms  ·  Click only".into(),
+            Intent::Controller => "Choose controller  ·  Ctrl+,".into(),
+            Intent::Discover => "Scan for controllers  ·  Ctrl+R".into(),
+            Intent::SelectController(_) => "Choose controller  ·  ↑ or ↓".into(),
+            Intent::ConnectController => "Connect  ·  Enter".into(),
+            Intent::Compact if self.compact => "Show full remote  ·  T".into(),
+            Intent::Compact => "Show mini remote  ·  T".into(),
+            Intent::Search => "Find rooms and activities  ·  Ctrl+K".into(),
+            Intent::Help => "Keyboard shortcuts  ·  ?".into(),
+            Intent::Close => "Close  ·  Esc".into(),
+        }
+    }
+
     fn clickable(
         &self,
         id: impl Into<ElementId>,
@@ -595,7 +691,8 @@ impl Remote {
         } else {
             self.colors.line
         };
-        div()
+        let hint = self.hint(&intent);
+        let button = div()
             .id(id)
             .flex()
             .items_center()
@@ -609,33 +706,37 @@ impl Remote {
             .active(|style| style.bg(rgb(pressed)))
             .on_click(
                 cx.listener(move |this, _, window, cx| this.perform(intent.clone(), window, cx)),
-            )
+            );
+        with_hint(button, hint)
     }
 
-    fn brand(&self, name: &str, large: bool) -> Div {
-        let name = name.to_lowercase();
-        let (glyph, color) = if name.contains("plex") {
-            ("❯", 0xffb534)
-        } else if name.contains("netflix") {
-            ("N", 0xf62738)
-        } else if name.contains("xbox") {
-            ("✕", 0x8ee7a2)
-        } else {
-            ("▣", self.colors.text)
+    fn brand(&self, activity: &Activity, large: bool) -> Div {
+        let (icon, local) = self.icons.lookup(activity.icon.as_deref());
+        let size = px(if large { 44.0 } else { 29.0 });
+        let icon = icon.clone();
+        let bundled = move || match &icon {
+            Icon::Artwork(image) => img(image.clone()).size(size).into_any_element(),
+            Icon::Badge(text) => div().child(*text).into_any_element(),
         };
-        let size = if large { 44.0 } else { 29.0 };
+        let content = match local {
+            Some(path) => img(path)
+                .size(size)
+                .with_fallback(bundled)
+                .into_any_element(),
+            None => bundled(),
+        };
         div()
             .flex()
-            .size(px(size))
+            .size(size)
             .flex_shrink_0()
             .items_center()
             .justify_center()
             .rounded(px(if large { 12.0 } else { 7.0 }))
             .bg(rgb(self.colors.dark))
-            .text_color(rgb(color))
+            .text_color(rgb(self.colors.text))
             .font_weight(FontWeight::BOLD)
-            .text_size(px(if large { 24.0 } else { 17.0 }))
-            .child(glyph)
+            .text_size(px(if large { 15.0 } else { 10.0 }))
+            .child(content)
     }
 
     fn heading(&self, label: &'static str) -> Div {
@@ -719,7 +820,7 @@ impl Remote {
                     .w_full()
                     .items_center()
                     .gap(px(9.0))
-                    .child(self.brand(&activity.name, false))
+                    .child(self.brand(activity, false))
                     .child(div().flex_1().child(activity.name.clone()))
                     .when(active || index < 9, |label| {
                         label.child(self.keycap(if active {
@@ -770,13 +871,16 @@ impl Remote {
         let base = if supported {
             self.clickable(id, label, Intent::Press(id), cx)
         } else {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(label)
-                .opacity(0.4)
+            with_hint(
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label)
+                    .opacity(0.4),
+                button_hint(id, false),
+            )
         };
         base.flex_1()
             .h(px(43.0))
@@ -880,13 +984,16 @@ impl Remote {
             let control = if self.supports(room, button) {
                 self.clickable(button, icon, Intent::Press(button), cx)
             } else {
-                div()
-                    .id(button)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon)
-                    .opacity(0.4)
+                with_hint(
+                    div()
+                        .id(button)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon)
+                        .opacity(0.4),
+                    button_hint(button, false),
+                )
             };
             pad = pad.child(
                 control
@@ -928,7 +1035,7 @@ impl Remote {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(self.brand(&activity.name, true))
+                .child(self.brand(activity, true))
                 .child(
                     div()
                         .child(
@@ -1108,16 +1215,25 @@ impl Remote {
         }
         let address = self.controller_input.read(cx).value();
         let connect_button = if self.connecting || address.trim().is_empty() {
-            div()
-                .px(px(10.0))
-                .py(px(6.0))
-                .text_color(rgb(self.colors.dim))
-                .child(if self.connecting {
-                    "Connecting…"
+            with_hint(
+                div()
+                    .id("connect-disabled")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_color(rgb(self.colors.dim))
+                    .child(if self.connecting {
+                        "Connecting…"
+                    } else {
+                        "Connect"
+                    }),
+                (if self.connecting {
+                    "Connecting to controller"
                 } else {
-                    "Connect"
+                    "Choose a controller or enter its address"
                 })
-                .into_any_element()
+                .into(),
+            )
+            .into_any_element()
         } else {
             self.clickable(
                 "connect-controller",
@@ -1131,16 +1247,25 @@ impl Remote {
             .into_any_element()
         };
         let scan_button = if self.discovering || self.connecting {
-            div()
-                .px(px(10.0))
-                .py(px(6.0))
-                .text_color(rgb(self.colors.dim))
-                .child(if self.discovering {
-                    "Scanning…"
+            with_hint(
+                div()
+                    .id("scan-disabled")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_color(rgb(self.colors.dim))
+                    .child(if self.discovering {
+                        "Scanning…"
+                    } else {
+                        "Rescan"
+                    }),
+                (if self.discovering {
+                    "Searching for controllers"
                 } else {
-                    "Rescan"
+                    "Wait for the connection to finish"
                 })
-                .into_any_element()
+                .into(),
+            )
+            .into_any_element()
         } else {
             self.clickable("scan-controllers", "Rescan", Intent::Discover, cx)
                 .border_1()
@@ -1319,11 +1444,12 @@ impl Render for Remote {
         } else {
             self.colors.warning
         });
+        let narrow = window.viewport_size().width < px(420.0);
         let header = div()
             .flex()
             .items_center()
-            .gap(px(10.0))
-            .px(px(17.0))
+            .gap(px(if narrow { 4.0 } else { 10.0 }))
+            .px(px(if narrow { 8.0 } else { 17.0 }))
             .flex_shrink_0()
             .h(px(if self.compact { 44.0 } else { 58.0 }))
             .bg(chrome)
@@ -1338,8 +1464,8 @@ impl Render for Remote {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(17.0))
-                    .child("Roomie"),
+                    .text_size(px(if narrow { 15.0 } else { 17.0 }))
+                    .child("Roomie Remote"),
             )
             .child(div().flex_1())
             .child(

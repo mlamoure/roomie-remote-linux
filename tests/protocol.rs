@@ -67,8 +67,8 @@ fn rooms_preserve_activity_order_and_treat_off_rooms_as_inactive() {
                 "currentactivityoff": true,
                 "currentactivityuuid": "off",
                 "activities": [
-                    { "activityuuid": "watch-tv", "name": "Watch TV" },
-                    { "activityuuid": "listen", "name": "Listen" }
+                    { "activityuuid": "watch-tv", "name": "Watch TV", "ic": "logo-zidoo" },
+                    { "activityuuid": "listen", "name": "Watch TV", "icon": "ch-espn" }
                 ]
             },
             {
@@ -88,6 +88,8 @@ fn rooms_preserve_activity_order_and_treat_off_rooms_as_inactive() {
     assert_eq!(rooms[0].current, None);
     assert_eq!(rooms[0].activities[0].id, "watch-tv");
     assert_eq!(rooms[0].activities[1].id, "listen");
+    assert_eq!(rooms[0].activities[0].icon.as_deref(), Some("logo-zidoo"));
+    assert_eq!(rooms[0].activities[1].icon.as_deref(), Some("ch-espn"));
     assert_eq!(rooms[1].current.as_deref(), Some("hidden-activity"));
     assert_eq!(rooms[2].current, None);
     assert_eq!(request.join().unwrap().0, "GET /api/v1/rooms HTTP/1.1");
@@ -101,8 +103,11 @@ fn capabilities_encode_the_activity_and_omit_unsupported_buttons() {
             "buttons": { "VolumeUp": { "role": "volume" }, "Play": null }
         })),
     );
-    let buttons = client.capabilities("toggle+").unwrap();
-    assert_eq!(buttons.into_iter().collect::<Vec<_>>(), ["VolumeUp"]);
+    let controls = client.capabilities("toggle+").unwrap();
+    assert_eq!(
+        controls.buttons.into_iter().collect::<Vec<_>>(),
+        ["VolumeUp"]
+    );
     assert_eq!(
         request.join().unwrap().0,
         "GET /api/v1/remote/capabilities?activityuuid=toggle%2B HTTP/1.1"

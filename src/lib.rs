@@ -1,6 +1,7 @@
 pub mod discovery;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -11,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 pub struct Client {
+    apple_tvs: OnceLock<HashSet<String>>,
     base: Url,
     http: reqwest::blocking::Client,
 }
@@ -28,6 +30,8 @@ pub struct Activity {
     #[serde(rename = "activityuuid")]
     pub id: String,
     pub name: String,
+    #[serde(default, rename = "ic", alias = "icon")]
+    pub icon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +46,36 @@ struct RoomResponse {
 #[derive(Deserialize)]
 struct CapabilitiesResponse {
     buttons: HashMap<String, Option<Map<String, Value>>>,
+}
+
+pub struct Controls {
+    pub buttons: HashSet<String>,
+    back_uses_menu: bool,
+}
+
+impl Controls {
+    pub fn resolve<'a>(&self, button: &'a str) -> &'a str {
+        if button == "Back" && self.back_uses_menu {
+            "Menu"
+        } else {
+            button
+        }
+    }
+}
+
+impl CapabilitiesResponse {
+    // Apple TV uses Menu for one level back. Never redirect to another device.
+    fn back_target(&self) -> Option<&str> {
+        let mapping = |key: &str| self.buttons.get(key)?.as_ref();
+        let back = mapping("Back")?;
+        let menu = mapping("Menu")?;
+        let id = back.get("deviceuuid")?.as_str()?;
+        (!id.is_empty()
+            && back.get("command")? == "BACK"
+            && menu.get("command")? == "MENU"
+            && menu.get("deviceuuid")? == id)
+            .then_some(id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -88,7 +122,11 @@ impl Client {
             .timeout(Duration::from_secs(5))
             .build()
             .context("Could not initialize the Roomie HTTP client")?;
-        Ok(Self { base, http })
+        Ok(Self {
+            base,
+            http,
+            apple_tvs: OnceLock::new(),
+        })
     }
 
     pub fn rooms(&self) -> Result<Vec<Room>> {
@@ -114,17 +152,37 @@ impl Client {
             .collect()
     }
 
-    pub fn capabilities(&self, activity_uuid: &str) -> Result<HashSet<String>> {
+    fn is_apple_tv(&self, id: &str) -> bool {
+        if let Some(ids) = self.apple_tvs.get() {
+            return ids.contains(id);
+        }
+        // Metadata is optional. Keep the standard mapping and retry on the next lookup.
+        let Ok(devices) = self.send::<Vec<Value>>(self.http.get(self.endpoint("devices"))) else {
+            return false;
+        };
+        self.apple_tvs
+            .get_or_init(|| apple_tv_ids(&devices))
+            .contains(id)
+    }
+
+    pub fn capabilities(&self, activity_uuid: &str) -> Result<Controls> {
         check_identifier(activity_uuid, "activity UUID")?;
         let mut url = self.endpoint("remote/capabilities");
         url.query_pairs_mut()
             .append_pair("activityuuid", activity_uuid);
         let capabilities: CapabilitiesResponse = self.send(self.http.get(url))?;
-        Ok(capabilities
+        let back_uses_menu = capabilities
+            .back_target()
+            .is_some_and(|id| self.is_apple_tv(id));
+        let buttons = capabilities
             .buttons
             .into_iter()
             .filter_map(|(button, resolution)| resolution.map(|_| button))
-            .collect())
+            .collect();
+        Ok(Controls {
+            buttons,
+            back_uses_menu,
+        })
     }
 
     pub fn start(&self, activity_uuid: &str) -> Result<()> {
@@ -196,3 +254,20 @@ fn check_identifier(value: &str, label: &str) -> Result<()> {
     ensure!(!value.trim().is_empty(), "Missing {label}");
     Ok(())
 }
+
+fn apple_tv_ids(devices: &[Value]) -> HashSet<String> {
+    devices
+        .iter()
+        .filter(|d| {
+            d["brand"] == "Apple"
+                && d["model"]
+                    .as_str()
+                    .is_some_and(|model| model == "Apple TV" || model.starts_with("Apple TV "))
+        })
+        .filter_map(|d| d["uuid"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/controls.rs"]
+mod controls_tests;

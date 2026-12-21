@@ -1,7 +1,7 @@
 // A single worker keeps blocking HTTP off the window thread and serializes key presses.
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender};
-use roomie_linux::{Client, Room};
+use roomie_linux::{Client, Controls, Room};
 use std::{
     collections::HashSet,
     env, fs,
@@ -22,12 +22,12 @@ pub enum Update {
     Controller(String),
     SetupError(String),
     Rooms(Vec<Room>),
-    Capabilities(String, HashSet<String>),
+    Capabilities(String, Controls),
     Error(String),
     Notice(String),
 }
 
-fn config_path() -> Result<PathBuf> {
+pub(crate) fn config_path() -> Result<PathBuf> {
     let base = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
