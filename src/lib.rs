@@ -1,5 +1,6 @@
 pub mod discovery;
 pub mod lexicon;
+pub mod volume;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::sync::OnceLock;
@@ -12,10 +13,57 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+pub use volume::{RoomVolume, Volume};
+
 pub struct Client {
     apple_tvs: OnceLock<HashSet<String>>,
     base: Url,
     http: reqwest::blocking::Client,
+}
+
+/// The controller's event stream, apart from the `Client` so it can be read on its own thread.
+pub struct EventSource {
+    url: Url,
+    http: reqwest::blocking::Client,
+}
+
+/// An open event stream.
+pub struct Events(std::io::BufReader<reqwest::blocking::Response>);
+
+/// The stream is opened again when nothing arrived for this long: a connection that went silent
+/// is then found out, and the controller sends every room's state again on connect.
+const EVENTS_QUIET: Duration = Duration::from_secs(60);
+
+impl EventSource {
+    /// Opens the stream. Ok(None) when the controller does not offer one (an older Roomie
+    /// answers 404); Err when it could not be reached.
+    pub fn open(&self) -> Result<Option<Events>> {
+        let response = self
+            .http
+            .get(self.url.clone())
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .send()
+            .context("Could not reach the Roomie controller")?;
+        let stream = response.status().is_success()
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|kind| kind.to_str().ok())
+                .is_some_and(|kind| kind.starts_with("text/event-stream"));
+        Ok(stream.then(|| Events(std::io::BufReader::new(response))))
+    }
+}
+
+impl Events {
+    /// Waits for the next event and returns the room volumes in it (none when it is a keepalive,
+    /// about something else, or written in a way this version does not know). Err when the
+    /// stream ended or stayed quiet too long: open it again.
+    pub fn wait(&mut self) -> Result<Vec<RoomVolume>> {
+        let data = volume::read_event(&mut self.0)
+            .context("The event stream stopped")?
+            .context("The event stream ended")?;
+        Ok(volume::answer(&data).unwrap_or_default())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -225,6 +273,47 @@ impl Client {
         })
     }
 
+    /// Every room's volume, from a Roomie that reports it. Ok(None) when the controller does not
+    /// (an older Roomie answers 404, and anything else that is not a readable answer counts the
+    /// same); Err when it could not be reached.
+    pub fn volumes(&self) -> Result<Option<Vec<RoomVolume>>> {
+        Ok(self.volume_state()?.and_then(|body| volume::answer(&body)))
+    }
+
+    /// The raw answer of the volume endpoint (`--check` shows it when it is not understood).
+    /// Ok(None) when the controller answers with an error status.
+    pub fn volume_state(&self) -> Result<Option<String>> {
+        let response = self
+            .http
+            .get(self.endpoint("remote/state"))
+            // Read between key presses, on the same thread: it must not hold them up for long.
+            .timeout(Duration::from_secs(2))
+            .send()
+            .context("Could not reach the Roomie controller")?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        Ok(Some(response.text().context(
+            "Could not read the Roomie controller's answer",
+        )?))
+    }
+
+    /// The event stream of this controller, to follow on another thread.
+    pub fn event_source(&self) -> Result<EventSource> {
+        let http = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(EVENTS_QUIET)
+            .build()
+            .context("Could not initialize the Roomie HTTP client")?;
+        Ok(EventSource {
+            url: self.endpoint("remote/events"),
+            http,
+        })
+    }
+
     pub fn start(&self, activity_uuid: &str) -> Result<()> {
         check_identifier(activity_uuid, "activity UUID")?;
         let _: Map<String, Value> = self.send(
@@ -243,11 +332,38 @@ impl Client {
                 .post(self.endpoint("remote/press"))
                 .json(&json!({ "button": button, "roomuuid": room_uuid, "action": "tap" })),
         )?;
-        if let Some(dispatched) = response.get("dispatched")
-            && dispatched.as_bool() != Some(true)
-        {
-            return Err(Refused("Roomie did not dispatch the button press".into()).into());
-        }
+        dispatched(&response)
+    }
+
+    /// Holds `button` down: the controller repeats its command until `release`, and lets go by
+    /// itself after `limit` whatever happens to this app or the network. Returns the session
+    /// `release` ends; None when the controller named none (it then lets go at `limit`).
+    pub fn hold(&self, room_uuid: &str, button: &str, limit: Duration) -> Result<Option<String>> {
+        check_identifier(room_uuid, "room UUID")?;
+        check_identifier(button, "button name")?;
+        let response: Map<String, Value> =
+            self.send(self.http.post(self.endpoint("remote/press")).json(&json!({
+                "button": button,
+                "roomuuid": room_uuid,
+                "action": "press",
+                "hold_ms": u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            })))?;
+        dispatched(&response)?;
+        Ok(response
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty())
+            .map(str::to_owned))
+    }
+
+    /// Lets go of a button held with `hold`.
+    pub fn release(&self, session: &str) -> Result<()> {
+        check_identifier(session, "hold session")?;
+        let _: Map<String, Value> = self.send(
+            self.http
+                .post(self.endpoint("remote/press"))
+                .json(&json!({ "action": "release", "session": session })),
+        )?;
         Ok(())
     }
 
@@ -371,6 +487,16 @@ pub fn failure(error: &anyhow::Error) -> Failure {
         reason: "The controller's answer couldn't be read.".into(),
         not_sent: false,
     }
+}
+
+/// A press the controller answered without dispatching it is a refusal.
+fn dispatched(response: &Map<String, Value>) -> Result<()> {
+    if let Some(dispatched) = response.get("dispatched")
+        && dispatched.as_bool() != Some(true)
+    {
+        return Err(Refused("Roomie did not dispatch the button press".into()).into());
+    }
+    Ok(())
 }
 
 fn check_identifier(value: &str, label: &str) -> Result<()> {

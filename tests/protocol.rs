@@ -194,6 +194,136 @@ fn volume_controls_use_the_roomie_remote_endpoint() {
 }
 
 #[test]
+fn a_hold_is_a_press_with_an_auto_release_and_ends_with_its_session() {
+    let (client, request) = mock(
+        "200 OK",
+        success(json!({"dispatched": true, "session": "session-1"})),
+    );
+    let session = client
+        .hold("room-1", "Select", Duration::from_secs(8))
+        .unwrap();
+    assert_eq!(session.as_deref(), Some("session-1"));
+    assert_eq!(
+        request.join().unwrap(),
+        (
+            "POST /api/v1/remote/press HTTP/1.1".into(),
+            json!({"roomuuid": "room-1", "button": "Select", "action": "press", "hold_ms": 8000})
+        )
+    );
+
+    // The release names only the session, as in Roomie's documentation.
+    let (client, request) = mock("200 OK", success(json!({"dispatched": true})));
+    client.release("session-1").unwrap();
+    assert_eq!(
+        request.join().unwrap(),
+        (
+            "POST /api/v1/remote/press HTTP/1.1".into(),
+            json!({"action": "release", "session": "session-1"})
+        )
+    );
+
+    // A controller that names no session lets go by itself; a refused hold is an error.
+    let (client, request) = mock("200 OK", success(json!({"dispatched": true})));
+    assert_eq!(
+        client
+            .hold("room-1", "Select", Duration::from_secs(8))
+            .unwrap(),
+        None
+    );
+    request.join().unwrap();
+    let (client, request) = mock("200 OK", success(json!({"dispatched": false})));
+    assert!(
+        client
+            .hold("room-1", "Select", Duration::from_secs(8))
+            .is_err()
+    );
+    request.join().unwrap();
+}
+
+#[test]
+fn volume_comes_from_the_room_state_and_an_older_roomie_has_none() {
+    let (client, request) = mock(
+        "200 OK",
+        success(json!([{
+            "roomuuid": "room-1",
+            "volume": { "level": 35, "display": "-45 dB", "mute": true }
+        }])),
+    );
+    let volumes = client.volumes().unwrap().unwrap();
+    assert_eq!(
+        request.join().unwrap().0,
+        "GET /api/v1/remote/state HTTP/1.1"
+    );
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].room_id.as_deref(), Some("room-1"));
+    assert_eq!(volumes[0].volume.label().as_deref(), Some("-45 dB"));
+    assert_eq!(volumes[0].volume.muted, Some(true));
+
+    // An older Roomie answers 404: no volume, and not an error.
+    let (client, request) = mock("404 Not Found", Value::Null);
+    assert_eq!(client.volumes().unwrap(), None);
+    request.join().unwrap();
+    // A failed envelope or something that is not JSON counts the same.
+    let (client, request) = mock("200 OK", json!({ "st": "fail", "co": 404, "da": null }));
+    assert_eq!(client.volumes().unwrap(), None);
+    request.join().unwrap();
+}
+
+/// A one-shot server that answers the next request with `response`, verbatim, and closes.
+fn raw(response: &'static str) -> (Client, JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&listener.local_addr().unwrap().to_string()).unwrap();
+    let request = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+        }
+        stream.write_all(response.as_bytes()).unwrap();
+        request_line.trim().to_owned()
+    });
+    (client, request)
+}
+
+#[test]
+fn the_event_stream_yields_room_volumes_until_it_ends() {
+    let (client, request) = raw(concat!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+        ": hello\n\n",
+        "event: state\ndata: {\"roomuuid\":\"room-1\",\"volume\":{\"level\":12,\"mute\":false}}\n\n",
+        "event: other\ndata: {\"something\":\"else\"}\n\n",
+    ));
+    let mut events = client.event_source().unwrap().open().unwrap().unwrap();
+    assert_eq!(
+        request.join().unwrap(),
+        "GET /api/v1/remote/events HTTP/1.1"
+    );
+    // The keepalive comes back as an event without volumes.
+    assert!(events.wait().unwrap().is_empty());
+    let volumes = events.wait().unwrap();
+    assert_eq!(volumes[0].room_id.as_deref(), Some("room-1"));
+    assert_eq!(volumes[0].volume.level, Some(12.0));
+    // An event about something else carries no volume, and the end of the stream is an error.
+    assert!(events.wait().unwrap().is_empty());
+    assert!(events.wait().is_err());
+
+    // Anything that is not an event stream means the controller has none.
+    let (client, request) =
+        raw("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+    assert!(client.event_source().unwrap().open().unwrap().is_none());
+    request.join().unwrap();
+    let (client, request) = raw("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    assert!(client.event_source().unwrap().open().unwrap().is_none());
+    request.join().unwrap();
+}
+
+#[test]
 fn room_state_distinguishes_off_listed_unlisted_and_toggle_activities() {
     let (client, request) = mock(
         "200 OK",

@@ -23,6 +23,13 @@ ${MOCK_CONTROL:-/tmp/roomie-mock-control} (one per line; write or delete the fil
   start-delay 3  large only: report a started activity as current only after this many seconds
 The same switches can be set at launch with MOCK_OFFLINE=1, MOCK_HANG=1, MOCK_DELAY=1.5,
 MOCK_FAIL=VolumeUp,Guide and MOCK_START_DELAY=3.
+
+Volume feedback (GET /api/v1/remote/state and the /api/v1/remote/events stream) is off unless
+MOCK_VOLUME is set, so by default both answer 404 like a Roomie without it. MOCK_VOLUME=40 starts
+every running room at level 40; MOCK_VOLUME=unknown offers the endpoints with no level or mute
+reported yet. VolumeUp, VolumeDown and VolumeMuteToggle then change the room's state. MOCK_EVENTS=0
+keeps the state endpoint but answers 404 for the stream. The JSON is this project's guess at what
+Roomie will send (its field names are not published yet): keep it in step with src/volume.rs.
 """
 import json
 import os
@@ -113,6 +120,25 @@ def large_scenario():
 ROOMS, CAPS = {"default": default_scenario, "large": large_scenario}[SCENARIO]()
 STATEFUL = SCENARIO != "default"
 LOCK = threading.Lock()
+VOLUME = os.environ.get("MOCK_VOLUME")
+EVENTS = os.environ.get("MOCK_EVENTS", "1") != "0"
+# Room uuid -> [level, muted]; the level is None until "reported". CHANGED wakes the streams.
+LEVELS = {room["roomuuid"]: [None if VOLUME == "unknown" else int(VOLUME), False]
+          for room in ROOMS} if VOLUME else {}
+CHANGED = threading.Condition(LOCK)
+
+
+def room_state(room):
+    """A room's state as /remote/state and /remote/events report it."""
+    state = {"roomuuid": room["roomuuid"], "roomname": room["roomname"]}
+    if room.get("currentactivityuuid") and not room.get("currentactivityoff"):
+        state["activityuuid"] = room["currentactivityuuid"]
+        level, muted = LEVELS[room["roomuuid"]]
+        volume = {"canSetLevel": True, "canStep": True, "canMute": True}
+        if level is not None:
+            volume.update(level=level, display=f"{level - 80} dB", mute=muted)
+        state["volume"] = volume
+    return state
 PENDING = []  # (time, room, activity) starts not yet reported
 
 
@@ -170,6 +196,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.gate() is None:
             return
         url = urlsplit(self.path)
+        if url.path in ("/api/v1/remote/state", "/api/v1/remote/events"):
+            if not VOLUME or (url.path.endswith("events") and not EVENTS):
+                self.send_response(404)
+                self.end_headers()
+            elif url.path.endswith("events"):
+                self.stream()
+            else:
+                with LOCK:
+                    self.reply([room_state(room) for room in ROOMS])
+            return
         with LOCK:
             settle()
             if url.path == "/api/v1/remote/capabilities":
@@ -195,6 +231,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(422)
             self.end_headers()
             return
+        if VOLUME and str(body.get("button", "")).startswith("Volume"):
+            with CHANGED:
+                state = LEVELS.get(body.get("roomuuid"))
+                if state and state[0] is not None:
+                    step = {"VolumeUp": 1, "VolumeDown": -1}.get(body["button"], 0)
+                    state[0] = max(0, min(100, state[0] + step))
+                    state[1] ^= body["button"] == "VolumeMuteToggle"
+                    CHANGED.notify_all()
         if STATEFUL:
             with LOCK:
                 if "au" in body and (room := room_of(body["au"])):
@@ -204,7 +248,29 @@ class Handler(BaseHTTPRequestHandler):
                         if room["roomuuid"] == body.get("roomuuid"):
                             room["currentactivityoff"] = True
                             room.pop("currentactivityuuid", None)
-        self.reply({})
+        # A hold (action press) names the session its release ends.
+        self.reply({"dispatched": True, "session": "S1"} if body.get("action") == "press" else {})
+
+    def stream(self):
+        """Server-sent events: every room's state on connect, then a room's whenever it changes."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        sent = {}
+        try:
+            while True:
+                with CHANGED:
+                    states = {room["roomuuid"]: room_state(room) for room in ROOMS}
+                    news = [state for uuid, state in states.items() if sent.get(uuid) != state]
+                    if not news:
+                        CHANGED.wait(1)
+                        continue
+                    sent = states
+                for state in news:
+                    self.wfile.write(f"event: state\ndata: {json.dumps(state)}\n\n".encode())
+                self.wfile.flush()
+        except OSError:
+            pass
 
     def reply(self, data):
         self.send_response(200)

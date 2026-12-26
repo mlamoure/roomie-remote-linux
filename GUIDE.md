@@ -19,7 +19,7 @@ The [Roomie API](https://roomieremote.com/support) uses plain HTTP. Keep it on a
 Open the downloaded file in your software center, or run these commands in the download folder with Flatpak installed.
 
 ```sh
-flatpak install --user "./roomie-linux-0.3.0-$(uname -m).flatpak"
+flatpak install --user "./roomie-linux-0.4.0-$(uname -m).flatpak"
 flatpak run io.github.mlamoure.RoomieLinux
 ```
 
@@ -47,14 +47,18 @@ When the desktop leaves window decorations to the app (GNOME on Wayland), the he
 
 ## Using the remote
 
-The left side lists your **rooms** (a filled dot means the room is on, with the running activity on the right) and the selected room's **activities**. On narrow windows the list is hidden: use **/** to switch rooms or start activities.
+One Roomie window runs per login. Launching the app again brings the open window forward instead of opening another. How far forward is up to your desktop: Hyprland focuses it when `misc:focus_on_activate` is on (Omarchy's default), X11 window managers raise and restore it, and GNOME or KDE on Wayland may only mark it as wanting attention.
+
+The left side lists your **rooms** (a filled dot means the room is on, with the running activity on the right) and the selected room's **activities**. On narrow windows the list is hidden: press **/**, or click the room or activity name above the keys, to switch rooms or start activities. **Ctrl+1**–**9** switches rooms directly.
 
 - **Start an activity** by clicking it, with **Alt+1**–**9**, or from search. Starting powers its equipment on. While Roomie starts it, the remote shows **Starting** and its keys wait; they return when Roomie reports the activity running. If Roomie hasn't reported it after 45 seconds, the remote says so and the keys return. While a start is under way, no other activity starts in that room.
 - Starting the activity that is already on (a click, **Alt+1**–**9**) only tells you it is on, so a stray click or key doesn't restart it. **Shift+click** it in the list to run it again.
 - **Off** (top right) turns the room off, also while an activity is starting. It has no keyboard shortcut, on purpose.
-- When a room is off, the remote shows its activities as large tiles. A room without activities says so; set them up in Roomie.
+- When a room is off, the remote shows its activities as large tiles. A room without activities says so; set them up in Roomie. Click the room name to switch to another room.
+- **Hold OK, Back, Home, Menu, Rewind or Fast forward** (the key or the mouse button) for a long press: after 0.4 seconds Roomie holds that button on the device until you let go, for 8 seconds at most. A shorter press is one press, sent as you let go. What a long press does is up to the device and Roomie's mapping for it.
 - Keys the running activity doesn't support are dimmed and do nothing. Back, Home, Menu, the playback keys and Mute show their keyboard shortcut in their corner; the arrows, OK, the volume keys and the row of extras don't. In **More**, the channel, Guide and Info keys show theirs. Hovering over a key for 0.7 seconds shows a tooltip with its shortcut.
 - The row under the main keys holds up to four extras the activity supports (such as channel, Guide and Info). **More** opens every other button the activity supports, in the groups Channel, Volume, Playback, Navigation, Numbers, Color and More (a group with nothing in it is left out). **Remote** or **Esc** returns.
+- **Volume and mute.** When the controller's Roomie reports the room's volume, the level shows between **−** and **+**, written as Roomie's own remote writes it (dB where the receiver counts in dB), and **Mute** lights up and reads **Muted** while the room is muted. The app looks for this each time it connects or reconnects, so there is nothing to set up, and it follows the controller's event stream to show a change at once. With a Roomie that doesn't report volume, or until the device has reported a level, the row is just the three keys. This part was written from Roomie's description of the feature, before Roomie shipped it: if your Roomie has volume feedback and no level appears, run [the check](#check-connectivity-without-operating-equipment) and report what it prints.
 - After the controller accepts a press, the bottom line shows **Sent to** the room. If a press fails, the bottom line turns red and says why, until you dismiss it, the next press succeeds, or 10 seconds pass. When the controller couldn't be reached or answered with an error, it says the press **wasn't sent**; when it didn't answer within 5 seconds, it says the press **may not have been sent**, because the controller may still have acted on it.
 - Presses go out one at a time. If the controller is slow, up to four wait their turn; a press that waited more than 2 seconds is dropped instead of being sent late, and the bottom line says how many weren't sent.
 
@@ -69,12 +73,12 @@ Press **?** in the app to see this table. Hover over a button for 0.7 seconds to
 | Action | Keys |
 | --- | --- |
 | Move | Arrow keys, or H J K L |
-| Select | Enter |
-| Back | Esc or Backspace (Esc first closes the More panel) |
-| Home | Home, or Shift+Esc |
-| Menu | C, or the keyboard's Menu key |
+| Select | Enter; hold for a long press |
+| Back | Backspace (**Bksp** on the key); hold for a long press |
+| Home | Home, or Shift+Esc; hold for a long press |
+| Menu | C, or the keyboard's Menu key; hold for a long press |
 | Play or pause | Space |
-| Rewind, fast forward | R, F |
+| Rewind, fast forward | R, F; hold to keep going |
 | Previous, next track | P, N |
 | Volume down, up | − and + (also =); hold to repeat |
 | Mute | M |
@@ -89,13 +93,15 @@ Press **?** in the app to see this table. Hover over a button for 0.7 seconds to
 | Keyboard shortcuts | ? |
 | Quit | Ctrl+Q |
 
+**Changed in 0.4.0:** **Esc** no longer sends Back (use **Backspace**), and a short press of Select, Back, Home, Menu, Rewind or Fast forward is sent as you let go of the key, because holding it now means a long press.
+
 **Changed in 0.3.0:** the bare digits **1**–**9** no longer start activities (they send channel digits when the activity supports them; use **Alt+1**–**9** to start an activity), and **Menu** moved from **F** to **C** (**F** is now fast forward).
 
-Turning a room off has no key, on purpose: use the **Off** button. Shortcuts apply while the window has focus and no dialog or text field is active. Held arrows, volume and channel keys, on the keyboard or with the mouse, send one press at once, then repeat about five times a second after a short delay, on X11 and Wayland alike; a repeat is skipped while the controller is still answering the previous one, so presses never pile up. Repeating stops for good after 8 seconds, and when the room or its activity changes, the controller goes offline, a dialog opens or the window loses focus; press again to continue. Every other key acts once per press, however long you hold it. Whether a key works depends on Roomie's mapping for the running activity: keys it does not support are dimmed.
+Turning a room off has no key, on purpose: use the **Off** button. Shortcuts apply while the window has focus and no dialog or text field is active. Held arrows, volume and channel keys, on the keyboard or with the mouse, send one press at once, then repeat about five times a second after a short delay, on X11 and Wayland alike; a repeat is skipped while the controller is still answering the previous one, so presses never pile up. Repeating stops for good after 8 seconds, and when the room or its activity changes, the controller goes offline, a dialog opens or the window loses focus; press again to continue. Select, Back, Home, Menu, Rewind and Fast forward are held on the device while you hold them (see [Using the remote](#using-the-remote)); the same things end that hold. Every other key acts once per press, however long you hold it. **Esc** is not a remote key: it closes the More panel, search and dialogs. Whether a key works depends on Roomie's mapping for the running activity: keys it does not support are dimmed.
 
 ### Search
 
-Press **/** or **Ctrl+K**, or click the search field or the activity title. Rooms are listed first, so when a room matches, **Enter** on the top result only switches rooms. When no room matches, the top result can be an activity, and **Enter** starts it. Activities show **Start**, or **Show** when already on (it switches to that room without restarting it). Once you type, the buttons of the selected room's running activity are listed too, and **Enter** presses one. **Up** and **Down** choose, **Esc** closes.
+Press **/** or **Ctrl+K**, or click the search field, the activity title, or the name of a room that is off. Rooms are listed first, so when a room matches, **Enter** on the top result only switches rooms. When no room matches, the top result can be an activity, and **Enter** starts it. Activities show **Start**, or **Show** when already on (it switches to that room without restarting it). Once you type, the buttons of the selected room's running activity are listed too, and **Enter** presses one. **Up** and **Down** choose, **Esc** closes.
 
 ## Mini remote
 
@@ -114,6 +120,14 @@ dofile(os.getenv("HOME") .. "/.config/hypr/roomie-mini.lua")
 ```
 
 The rule keys off the window title "Roomie — Mini" and centers a 380 × 208 floating remote. **Full** returns a tiled window to the tiling layout; Hyprland determines its slot. A previously floating window returns to its original position and size. Leave fullscreen before switching.
+
+## What's new in 0.4.0
+
+- **Long press.** Hold OK, Back, Home, Menu, Rewind or Fast forward, with the key or the mouse, and Roomie holds that button on the device until you let go.
+- **Back is Backspace.** Esc now only closes the More panel, search and dialogs.
+- **Switching rooms in a narrow window.** The name of a room that is off opens search, like the title of a running room, and the bottom line shows **/ Rooms**.
+- **One window.** Launching the app again brings the open window forward instead of opening a second one.
+- **Volume and mute**, once your Roomie reports them: the level between **−** and **+**, and a lit **Muted** key. The app notices by itself when the controller's Roomie gains this.
 
 ## What's new in 0.3.0
 
@@ -149,3 +163,7 @@ docker run --rm --network none -v "$PWD:/src" -v "$PWD/target/evidence:/evidence
 ## Check connectivity without operating equipment
 
 Run `flatpak run io.github.mlamoure.RoomieLinux --check` or `roomie-linux --check` for a native build. This reads room information and checks the available buttons for each activity. It prints counts and exits without starting an activity or pressing a button.
+
+It also says whether the controller reports volume: not offered (your Roomie doesn't have it), reported for a number of rooms, or offered but not understood. In the last case it prints the controller's answer, which names your rooms; that answer is what to send with a report.
+
+If the remote misbehaves on a Roomie that has volume feedback, start it with `ROOMIE_EVENTS=off` to leave the controller's event stream closed. The level is then read every 3 seconds and right after a volume key.

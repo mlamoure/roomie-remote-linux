@@ -9,7 +9,7 @@ use std::{
 
 use gpui::*;
 use gpui_component::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
-use roomie_linux::{Controls, Room};
+use roomie_linux::{Controls, Room, RoomVolume, Volume};
 
 use crate::backend::{Command, Commands, Found, Update, config_path, connect};
 use crate::icons::Icons;
@@ -70,6 +70,8 @@ pub struct Remote {
     rooms: Vec<Room>,
     room_id: Option<String>,
     capabilities: HashMap<String, Controls>,
+    /// Each room's volume, by room id, where the controller reports it.
+    volumes: HashMap<String, Volume>,
     online: bool,
     connected_once: bool,
     compact: bool,
@@ -114,6 +116,10 @@ pub struct Remote {
     /// Pressed look, hold-to-repeat, More panel and the pending start (panel.rs).
     pressed: Option<(String, Instant)>,
     held: Option<(String, Instant)>,
+    /// A key that is down and can be held on the device (panel.rs).
+    long_press: Option<panel::LongPress>,
+    /// The click that ends a pointer hold is not a tap.
+    swallow_click: bool,
     more_open: bool,
     pending_start: Option<(String, String, Instant)>,
     /// Footer messages and the offline panel.
@@ -179,6 +185,7 @@ impl Remote {
                             Update::Controller(address) => {
                                 if this.controller.as_ref() != Some(&address) {
                                     this.capabilities.clear();
+                                    this.volumes.clear();
                                     this.rooms.clear();
                                     this.room_id = None;
                                     this.online = false;
@@ -225,8 +232,26 @@ impl Remote {
                             Update::Capabilities(activity, buttons) => {
                                 this.capabilities.insert(activity, buttons);
                             }
+                            Update::Volumes(volumes) => {
+                                this.volumes = this.by_room(volumes);
+                            }
+                            Update::VolumeChanged(volumes) => {
+                                // An event may carry only what changed: what it leaves out
+                                // stays as it was (the next poll corrects it if need be).
+                                for (room, change) in this.by_room(volumes) {
+                                    let volume = this.volumes.entry(room).or_default();
+                                    if change.level.is_some() || change.text.is_some() {
+                                        volume.level = change.level;
+                                        volume.text = change.text;
+                                    }
+                                    if change.muted.is_some() {
+                                        volume.muted = change.muted;
+                                    }
+                                }
+                            }
                             Update::Offline { error, retry_in } => {
                                 this.online = false;
+                                this.volumes.clear();
                                 this.end_holds();
                                 this.connected_once = true;
                                 if this.offline_since.is_none() {
@@ -376,6 +401,7 @@ impl Remote {
             rooms: Vec::new(),
             room_id: None,
             capabilities: HashMap::new(),
+            volumes: HashMap::new(),
             online: false,
             connected_once: false,
             compact: false,
@@ -414,6 +440,8 @@ impl Remote {
             framed: false,
             pressed: None,
             held: None,
+            long_press: None,
+            swallow_click: false,
             more_open: false,
             failure: None,
             sent: None,
@@ -440,6 +468,33 @@ impl Remote {
                 .is_none_or(|set| set.buttons.contains(button))
     }
 
+    /// Volumes by the id of the room they belong to. The controller names the room by its id,
+    /// or by its name when it sends no id. Left out: a room this app does not list, and a room
+    /// named twice (two answers for one room say nothing certain about either).
+    fn by_room(&self, volumes: Vec<RoomVolume>) -> HashMap<String, Volume> {
+        let mut rooms = HashMap::new();
+        let mut twice = Vec::new();
+        for entry in volumes {
+            let room = match (&entry.room_id, &entry.room_name) {
+                (Some(id), _) => self.rooms.iter().find(|room| &room.id == id),
+                (None, Some(name)) => self
+                    .rooms
+                    .iter()
+                    .find(|room| room.name.eq_ignore_ascii_case(name)),
+                (None, None) => None,
+            };
+            if let Some(room) = room
+                && rooms.insert(room.id.clone(), entry.volume).is_some()
+            {
+                twice.push(room.id.clone());
+            }
+        }
+        for room in twice {
+            rooms.remove(&room);
+        }
+        rooms
+    }
+
     fn notice(&mut self, message: String) {
         self.feedback = message;
         self.feedback_until = Some(Instant::now() + Duration::from_secs(4));
@@ -451,10 +506,28 @@ impl Remote {
         }
     }
 
-    /// Ends any mouse or keyboard hold-to-repeat and its pressed look.
+    /// Ends any mouse or keyboard hold (a repeat, or a button held on the device) and its
+    /// pressed look.
     fn end_holds(&mut self) {
         self.held = None;
         self.key_repeat = None;
+        self.drop_press();
+    }
+
+    /// One tap of `button` in the selected room, if it can be sent now.
+    fn tap(&mut self, button: &str) {
+        if let Some((room, button)) = self.target(button) {
+            // Off during a start: the start is over, whatever Roomie does with it.
+            if button == "ActivityOff"
+                && self
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|(r, _, _)| *r == room)
+            {
+                self.pending_start = None;
+            }
+            self.send(Command::Press(room, button));
+        }
     }
 
     /// Ignore pointer presses for a moment: a dialog just closed under the pointer.
@@ -513,20 +586,7 @@ impl Remote {
                     self.start_pending(&room, &activity, cx);
                 }
             }
-            Intent::Press(button) => {
-                if let Some((room, button)) = self.target(button) {
-                    // Off during a start: the start is over, whatever Roomie does with it.
-                    if button == "ActivityOff"
-                        && self
-                            .pending_start
-                            .as_ref()
-                            .is_some_and(|(r, _, _)| *r == room)
-                    {
-                        self.pending_start = None;
-                    }
-                    self.send(Command::Press(room, button));
-                }
-            }
+            Intent::Press(button) => self.tap(button),
             Intent::Controller => {
                 self.end_holds();
                 self.overlay = Some(Overlay::Controller);

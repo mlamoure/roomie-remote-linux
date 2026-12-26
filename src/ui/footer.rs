@@ -8,7 +8,8 @@ use super::{Intent, Remote};
 impl Remote {
     /// The status line. The first that applies: a failed command (the whole bar turns `warn`, with
     /// Dismiss), offline, a start in progress, "Sent to ..." after an accepted press, a notice, and
-    /// otherwise the key hints. `wide` adds the third hint.
+    /// otherwise the key hints. `wide` adds the Back hint; without the room list (not `wide`)
+    /// the hints start with how to reach the other rooms.
     pub(super) fn footer(&self, wide: bool, cx: &Context<Self>) -> Div {
         let failed = self.failure.as_ref().map(|(sentence, _)| sentence.clone());
         let (bg, ink) = if failed.is_some() {
@@ -49,13 +50,16 @@ impl Remote {
         } else if !self.feedback.is_empty() {
             line.child(text(self.feedback.clone()))
         } else {
-            line.child(kbd(&self.theme, "Arrows"))
-                .child("Navigate")
-                .child(kbd(&self.theme, "Enter"))
-                .child("Select")
-                .when(wide, |line| {
-                    line.child(kbd(&self.theme, "Esc")).child("Back")
-                })
+            line.when(!wide, |line| {
+                line.child(kbd(&self.theme, "/")).child("Rooms")
+            })
+            .child(kbd(&self.theme, "Arrows"))
+            .child("Navigate")
+            .child(kbd(&self.theme, "Enter"))
+            .child("Select")
+            .when(wide, |line| {
+                line.child(kbd(&self.theme, "Backspace")).child("Back")
+            })
         };
         let right = if self.failure.is_some() {
             footer_button(self, "footer-dismiss", Intent::Dismiss, ink, cx)

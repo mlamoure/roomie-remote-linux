@@ -8,8 +8,15 @@ use super::*;
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-/// A local mock controller that logs each request as "METHOD path [button]".
+/// A local mock controller that logs each request as "METHOD path [button]"; a hold as
+/// "... hold button" and its release as "... release session". Like a Roomie without volume
+/// feedback, it answers 404 for the room state and the event stream.
 fn mock(listener: TcpListener, press_delay: Duration) -> Log {
+    mock_with(listener, press_delay, None)
+}
+
+/// The same, answering the room state with `state` when there is one.
+fn mock_with(listener: TcpListener, press_delay: Duration, state: Option<Value>) -> Log {
     let log = Log::default();
     let requests = log.clone();
     std::thread::spawn(move || {
@@ -38,27 +45,50 @@ fn mock(listener: TcpListener, press_delay: Duration) -> Log {
             let mut parts = line.split_whitespace();
             let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
             let path = path.split('?').next().unwrap();
+            // A state of "hang up" closes the connection without an answer.
+            if path == "/api/v1/remote/state" && state == Some(json!("hang up")) {
+                requests.lock().unwrap().push(format!("{method} {path}"));
+                continue;
+            }
+            let mut status = "200 OK";
             let data = match path {
+                "/api/v1/remote/state" | "/api/v1/remote/events" => match (path, &state) {
+                    ("/api/v1/remote/state", Some(state)) => state.clone(),
+                    _ => {
+                        status = "404 Not Found";
+                        Value::Null
+                    }
+                },
                 "/api/v1/rooms" => json!([{
                     "roomuuid": "room-1", "roomname": "Room One", "currentactivityuuid": "watch",
                     "activities": [{ "activityuuid": "watch", "name": "Watch" }]
                 }]),
                 "/api/v1/remote/capabilities" => json!({ "buttons": { "VolumeUp": {} } }),
+                "/api/v1/remote/press" if body["action"] == "release" => json!({}),
                 "/api/v1/remote/press" => {
                     std::thread::sleep(press_delay);
-                    json!({ "dispatched": true })
+                    if body["action"] == "press" {
+                        json!({ "dispatched": true, "session": "session-1" })
+                    } else {
+                        json!({ "dispatched": true })
+                    }
                 }
                 _ => json!({}),
             };
             let button = body["button"].as_str().unwrap_or_default();
+            let what = match body["action"].as_str() {
+                Some("press") => format!("hold {button}"),
+                Some("release") => format!("release {}", body["session"].as_str().unwrap()),
+                _ => button.to_owned(),
+            };
             requests
                 .lock()
                 .unwrap()
-                .push(format!("{method} {path} {button}").trim().to_owned());
+                .push(format!("{method} {path} {what}").trim().to_owned());
             let response = json!({ "st": "success", "co": 200, "da": data }).to_string();
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                 response.len()
             )
             .ok();
@@ -68,7 +98,7 @@ fn mock(listener: TcpListener, press_delay: Duration) -> Log {
 }
 
 fn start(host: String) -> (Commands, Receiver<Update>) {
-    let (commands, rx) = async_channel::bounded(QUEUE);
+    let (commands, rx) = async_channel::unbounded();
     let (tx, updates) = async_channel::unbounded();
     std::thread::spawn(move || worker(rx, tx, Some(host)));
     (Commands(commands), updates)
@@ -295,4 +325,156 @@ fn a_second_scan_does_not_start_while_one_runs() {
     scan(tx, &scanning);
     std::thread::sleep(Duration::from_millis(200));
     assert!(updates.try_recv().is_err(), "a second scan started");
+}
+
+#[test]
+fn a_hold_is_released_with_its_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let log = mock(listener, Duration::ZERO);
+    let (commands, updates) = start(host);
+    wait_for(&updates, |u| matches!(u, Update::Rooms(_)));
+
+    assert!(commands.try_send(Command::Hold("room-1".into(), "Select".into())));
+    wait_for(
+        &updates,
+        |u| matches!(u, Update::Sent { room, button } if room == "room-1" && button == "Select"),
+    );
+    assert!(commands.try_send(Command::Release));
+    // A second Release has nothing left to let go of.
+    assert!(commands.try_send(Command::Release));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(presses(&log), ["hold Select", "release session-1"]);
+}
+
+#[test]
+fn a_release_waits_for_a_slow_hold_and_is_not_dropped_as_stale() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    // The hold takes longer to answer than a press may wait (MAX_WAIT).
+    let log = mock(listener, MAX_WAIT + Duration::from_millis(300));
+    let (commands, updates) = start(host);
+    wait_for(&updates, |u| matches!(u, Update::Rooms(_)));
+
+    assert!(commands.try_send(Command::Hold("room-1".into(), "Rewind".into())));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(commands.try_send(Command::Release));
+    wait_for(&updates, |u| matches!(u, Update::Sent { .. }));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(presses(&log), ["hold Rewind", "release session-1"]);
+}
+
+#[test]
+fn a_release_without_a_hold_sends_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let log = mock(listener, Duration::ZERO);
+    let (commands, updates) = start(host);
+    wait_for(&updates, |u| matches!(u, Update::Rooms(_)));
+
+    assert!(commands.try_send(Command::Release));
+    press(&commands, "VolumeUp");
+    wait_for(&updates, |u| matches!(u, Update::Sent { .. }));
+    assert_eq!(presses(&log), ["VolumeUp"]);
+}
+
+#[test]
+fn a_controller_without_volume_feedback_is_asked_once_per_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let log = mock(listener, Duration::ZERO);
+    let (commands, updates) = start(host);
+    // No volume: the remote is told so once, and looks as it always did.
+    wait_for(
+        &updates,
+        |u| matches!(u, Update::Volumes(v) if v.is_empty()),
+    );
+    for _ in 0..2 {
+        assert!(commands.try_send(Command::Refresh));
+        wait_for(&updates, |u| matches!(u, Update::Rooms(_)));
+    }
+    press(&commands, "VolumeUp");
+    wait_for(&updates, |u| matches!(u, Update::Sent { .. }));
+    std::thread::sleep(VOLUME_SETTLE + Duration::from_millis(300));
+    assert_eq!(count(&log, "GET /api/v1/remote/state"), 1);
+    assert_eq!(count(&log, "GET /api/v1/remote/events"), 0);
+}
+
+#[test]
+fn volume_is_read_with_every_poll_and_soon_after_a_volume_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let state = json!([{
+        "roomuuid": "room-1",
+        "volume": { "level": 40, "display": "-40 dB", "mute": false }
+    }]);
+    let log = mock_with(listener, Duration::ZERO, Some(state));
+    let (commands, updates) = start(host);
+    let reported = |u: &Update| {
+        matches!(u, Update::Volumes(v) if v.len() == 1
+            && v[0].room_id.as_deref() == Some("room-1")
+            && v[0].volume.label().as_deref() == Some("-40 dB")
+            && v[0].volume.muted == Some(false))
+    };
+    wait_for(&updates, reported);
+    // The stream is tried once; this controller has none, so the poll carries on alone.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(count(&log, "GET /api/v1/remote/events"), 1);
+
+    assert!(commands.try_send(Command::Refresh));
+    wait_for(&updates, reported);
+    let before = count(&log, "GET /api/v1/remote/state");
+    assert_eq!(before, 2);
+
+    // A volume key: the level is read again shortly after, not at the next poll.
+    press(&commands, "VolumeUp");
+    wait_for(&updates, reported);
+    assert_eq!(count(&log, "GET /api/v1/remote/state"), before + 1);
+    // Any other key does not ask.
+    press(&commands, "Select");
+    wait_for(&updates, |u| matches!(u, Update::Sent { .. }));
+    std::thread::sleep(VOLUME_SETTLE + Duration::from_millis(300));
+    assert_eq!(count(&log, "GET /api/v1/remote/state"), before + 1);
+}
+
+#[test]
+fn a_volume_request_that_fails_is_not_repeated_with_every_poll() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let log = mock_with(listener, Duration::ZERO, Some(json!("hang up")));
+    let (commands, updates) = start(host);
+    wait_for(
+        &updates,
+        |u| matches!(u, Update::Volumes(v) if v.is_empty()),
+    );
+    for _ in 0..2 {
+        assert!(commands.try_send(Command::Refresh));
+        wait_for(&updates, |u| matches!(u, Update::Rooms(_)));
+    }
+    assert_eq!(count(&log, "GET /api/v1/remote/state"), 1);
+    // The remote itself is unaffected.
+    press(&commands, "VolumeUp");
+    wait_for(&updates, |u| matches!(u, Update::Sent { .. }));
+}
+
+#[test]
+fn a_release_is_accepted_when_the_queue_is_full() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let log = mock(listener, Duration::from_millis(400));
+    let (commands, updates) = start(host);
+    wait_for(&updates, |u| matches!(u, Update::Rooms(_)));
+
+    // A hold in flight and four presses waiting: nothing more fits, except the release.
+    assert!(commands.try_send(Command::Hold("room-1".into(), "Select".into())));
+    std::thread::sleep(Duration::from_millis(50));
+    for button in ["B", "C", "D", "E"] {
+        press(&commands, button);
+    }
+    assert!(!commands.try_send(Command::Press("room-1".into(), "X".into())));
+    assert!(commands.try_send(Command::Release));
+    std::thread::sleep(Duration::from_millis(2500));
+    let sent = presses(&log);
+    assert_eq!(sent[0], "hold Select");
+    assert!(sent.contains(&"release session-1".to_owned()), "{sent:?}");
 }
