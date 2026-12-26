@@ -1,17 +1,19 @@
 // The remote panel: title row, key bank, the More panel, room states (off, no activities,
-// starting, unlisted) and the Mini layout. Key presses, the keyboard flash and mouse
-// hold-to-repeat live here too, so every key draws its pressed look from one place.
+// starting, unlisted) and the Mini layout. Key presses, the keyboard flash, mouse
+// hold-to-repeat and holding a button on the device live here too, so every key draws its
+// pressed look from one place.
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use roomie_linux::{Activity, Room, RoomState, base_id, lexicon};
+use roomie_linux::{Activity, Room, RoomState, Volume, base_id, lexicon};
 
 use super::glyphs::{Glyph, glyph, glyph_stroke};
 use super::keymap::{button_hint, legend};
 use super::widgets::{KeyLook, icon_label, kbd, keycap, tile, with_tooltip};
 use super::{Intent, Remote};
 use crate::backend::Command;
+pub(super) use crate::backend::HOLD_LIMIT;
 
 /// Buttons that repeat while the key or mouse button is held.
 pub(super) const REPEATABLE: &[&str] = &[
@@ -24,12 +26,27 @@ pub(super) const REPEATABLE: &[&str] = &[
     "ChannelUp",
     "ChannelDown",
 ];
+/// Buttons that are held on the device while the key or mouse button is held (`arm_press`):
+/// the ones a long press means something for. Every other button acts once however long it is
+/// held, so a held Play/Pause or Mute never toggles over and over.
+pub(super) const HOLDABLE: &[&str] = &["Select", "Back", "Home", "Menu", "Rewind", "FastForward"];
 const FLASH: Duration = Duration::from_millis(140);
 const REPEAT_DELAY: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(180);
-/// The longest one hold repeats, mouse or keyboard: a last safety net against a release that
-/// never arrives.
-pub(super) const HOLD_LIMIT: Duration = Duration::from_secs(8);
+/// A key down this long is a hold, not a tap.
+const HOLD_DELAY: Duration = Duration::from_millis(400);
+/// How soon to look again when a keyboard key may be between an X11 release and press.
+const HOLD_RECHECK: Duration = Duration::from_millis(15);
+
+/// A HOLDABLE key while it is down. Nothing is sent when it goes down: released
+/// within HOLD_DELAY it is one tap; still down after that, the controller holds the button
+/// (`sent`) until the key comes up.
+pub(super) struct LongPress {
+    button: &'static str,
+    at: Instant,
+    keyboard: bool,
+    sent: bool,
+}
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 /// Below this panel width the More panel and the activity tiles use one column.
 const NARROW: f32 = 480.0;
@@ -68,8 +85,12 @@ impl Remote {
 
     fn is_pressed(&self, button: &str) -> bool {
         self.held.as_ref().is_some_and(|(held, _)| held == button)
-            // A repeatable key stays pressed while its keyboard key is held down.
+            // A key stays pressed while its keyboard key is held down.
             || self.key_repeat.is_some_and(|(key, _, _)| key == button)
+            || self
+                .long_press
+                .as_ref()
+                .is_some_and(|press| press.button == button)
             || self
                 .pressed
                 .as_ref()
@@ -96,21 +117,152 @@ impl Remote {
         })
     }
 
+    /// A HOLDABLE key went down (`keyboard`: on the keyboard, otherwise under the
+    /// pointer). If it is still down after HOLD_DELAY, and it means what it meant then, the
+    /// controller is told to hold the button; `finish_press` lets go. The controller lets go by
+    /// itself at HOLD_LIMIT, and so does the key on screen.
+    pub(super) fn arm_press(
+        &mut self,
+        button: &'static str,
+        keyboard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let at = Instant::now();
+        self.drop_press();
+        self.long_press = Some(LongPress {
+            button,
+            at,
+            keyboard,
+            sent: false,
+        });
+        let context = self.hold_context();
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(HOLD_DELAY).await;
+            // On X11 a held key arrives as releases and presses a moment apart, and a real
+            // release is only known as one a moment later: while the key is between the two,
+            // look again rather than hold a key that is already up.
+            let mut looks = 0;
+            let holding = loop {
+                let Ok(sent) = view.update(cx, |this, _| this.start_hold(button, at, &context))
+                else {
+                    return;
+                };
+                match sent {
+                    Some(sent) => break sent,
+                    None if looks < 4 => looks += 1,
+                    None => break false,
+                }
+                cx.background_executor().timer(HOLD_RECHECK).await;
+            };
+            if !holding {
+                return;
+            }
+            cx.background_executor()
+                .timer(HOLD_LIMIT - HOLD_DELAY)
+                .await;
+            view.update(cx, |this, cx| {
+                if this.long_press.as_ref().is_some_and(|press| press.at == at) {
+                    // The controller has let go by now; the Release only clears its session.
+                    this.swallow_click = !keyboard;
+                    this.drop_press();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The armed key has been down for HOLD_DELAY: tells the controller to hold the button.
+    /// Some(true) when the hold went out, Some(false) when it will not (the key is up, or no
+    /// longer means what it meant), None when the keyboard key may be between an X11 release
+    /// and press: ask again shortly.
+    fn start_hold(
+        &mut self,
+        button: &'static str,
+        at: Instant,
+        context: &Option<(String, Option<String>, bool, bool)>,
+    ) -> Option<bool> {
+        let Some(press) = self
+            .long_press
+            .as_ref()
+            .filter(|press| press.at == at && !press.sent)
+        else {
+            return Some(false);
+        };
+        if press.keyboard && !self.keys.is_down() {
+            return if self.keys.holding(Instant::now()) {
+                None
+            } else {
+                Some(false)
+            };
+        }
+        if context.is_none() || self.hold_context() != *context {
+            return Some(false);
+        }
+        let Some((room, name)) = self.target(button) else {
+            return Some(false);
+        };
+        if !self.tx.try_send(Command::Hold(room, name)) {
+            // Not queued: the key stays a tap.
+            return Some(false);
+        }
+        if let Some(press) = self.long_press.as_mut() {
+            press.sent = true;
+        }
+        Some(true)
+    }
+
+    /// The key armed by `arm_press` came up. A hold is released; a key that was not down long
+    /// enough to be one is a tap when `tap` (the key came up on itself).
+    pub(super) fn finish_press(&mut self, keyboard: bool, tap: bool, cx: &mut Context<Self>) {
+        let Some(press) = self.long_press.take_if(|press| press.keyboard == keyboard) else {
+            return;
+        };
+        if press.sent {
+            self.send(Command::Release);
+            self.swallow_click = !keyboard;
+        } else if tap {
+            if keyboard && self.target(press.button).is_some() {
+                self.flash(press.button, cx);
+            }
+            self.tap(press.button);
+        }
+        cx.notify();
+    }
+
+    /// Forgets the key that is down: a hold is released, and nothing is tapped. The mouse
+    /// button may still be down on that key: the click that follows its release is not a tap.
+    pub(super) fn drop_press(&mut self) {
+        if let Some(press) = self.long_press.take()
+            && press.sent
+        {
+            self.send(Command::Release);
+            self.swallow_click |= !press.keyboard;
+        }
+    }
+
     /// Mouse down on a key: drawn pressed until release. A repeatable key is pressed now and then
     /// repeated (one tap per tick, never queued behind a slow controller) while it stays held
-    /// and nothing it depends on changed.
+    /// and nothing it depends on changed. Any other key is tapped by the click that follows; a
+    /// HOLDABLE one is held on the device instead when the button stays down (`arm_press`).
     pub(super) fn hold(
         &mut self,
         button: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.swallow_click = false;
         if self.pointer_blocked() {
             return;
         }
         let started = Instant::now();
         self.held = Some((button.to_owned(), started));
         cx.notify();
+        if HOLDABLE.contains(&button) {
+            self.arm_press(button, false, cx);
+        }
         if !REPEATABLE.contains(&button) {
             return;
         }
@@ -150,10 +302,13 @@ impl Remote {
         .detach();
     }
 
+    /// The mouse button came up, or the pointer left the key. The tap of a short press is the
+    /// click's (`press_handlers`), so nothing is tapped here.
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
         if self.held.take().is_some() {
             cx.notify();
         }
+        self.finish_press(false, false, cx);
     }
 
     /// The room and the controller's button name for a press of `button`, if it can be sent now.
@@ -181,6 +336,7 @@ impl Remote {
         self.pending_start = Some((room.to_owned(), activity.to_owned(), started));
         self.more_open = false;
         self.held = None;
+        self.drop_press();
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(START_TIMEOUT).await;
             view.update(cx, |this, cx| {
@@ -315,7 +471,17 @@ impl Remote {
             }))
             .when(!REPEATABLE.contains(&button), |element| {
                 element.on_click(cx.listener(move |this, _, window, cx| {
-                    if !this.pointer_blocked() {
+                    // The click that ends a hold is not a tap, whichever of the click and the
+                    // mouse-up reaches us first.
+                    let held = std::mem::take(&mut this.swallow_click)
+                        || this
+                            .long_press
+                            .as_ref()
+                            .is_some_and(|press| press.sent && !press.keyboard);
+                    let _ = this
+                        .long_press
+                        .take_if(|press| !press.keyboard && !press.sent);
+                    if !held && !this.pointer_blocked() {
                         this.perform(Intent::Press(button), window, cx)
                     }
                 }))
@@ -395,18 +561,34 @@ impl Remote {
             }))
     }
 
+    /// Volume down, the level where the controller reports one, volume up and Mute. Without a
+    /// reported level or mute (an older Roomie, or a device that has not reported yet) the row is
+    /// just the three keys: no placeholder and no guessed value.
     fn volume_row(&self, room: &Room, height: f32, cx: &Context<Self>) -> Div {
         let look = KeyLook {
             height,
             ..KeyLook::default()
         };
+        let volume = self.volumes.get(&room.id);
+        let muted = volume.is_some_and(|volume| volume.muted == Some(true));
+        let level = volume.and_then(Volume::label);
         let mute = self.remote_key(
             room,
             "VolumeMuteToggle",
-            "Mute or unmute",
-            look.clone(),
+            if muted {
+                "Muted. Unmute"
+            } else {
+                "Mute or unmute"
+            },
+            KeyLook {
+                primary: muted,
+                ..look.clone()
+            },
             !self.compact,
-            |ink| icon_label(Glyph::Mute, 17.0, "Mute", ink).into_any_element(),
+            |ink| {
+                let label = if muted { "Muted" } else { "Mute" };
+                icon_label(Glyph::Mute, 17.0, label, ink).into_any_element()
+            },
             cx,
         );
         let step = |button, aria, icon| {
@@ -426,6 +608,26 @@ impl Remote {
             .w_full()
             .gap(px(10.0))
             .child(step("VolumeDown", "Volume down", Glyph::Minus))
+            .children(level.map(|level| {
+                div()
+                    .id("volume-level")
+                    .role(Role::Status)
+                    .aria_label(format!("Volume {level}"))
+                    .flex()
+                    .flex_none()
+                    .min_w(px(if self.compact { 40.0 } else { 52.0 }))
+                    .h(px(height))
+                    .items_center()
+                    .justify_center()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if muted {
+                        self.theme.dim
+                    } else {
+                        self.theme.text
+                    })
+                    .child(level)
+            }))
             .child(step("VolumeUp", "Volume up", Glyph::Plus))
             // 104 of 380 in the full panel, of 352 in Mini.
             .child(
@@ -730,7 +932,7 @@ impl Remote {
             icon_label(Glyph::Back, 15.0, "Remote", self.theme.text),
         )
         // On this short key the legend sits level with the label.
-        .children(legend("Back").map(|legend| {
+        .children(Some("Esc").map(|legend| {
             div()
                 .absolute()
                 .top(px(9.0))
@@ -898,15 +1100,23 @@ impl Remote {
         tile(&self.theme, size).child(glyph_stroke(Glyph::Power, size / 2.0, 2.0, self.theme.dim))
     }
 
-    /// Room off or without activities: the room name and its state.
-    fn room_head(&self, room: &Room, state: &str) -> Div {
+    /// Room off or without activities: the room name, its state and a chevron. Like the title of
+    /// a running room it is a button that opens Search, which lists the rooms first: the way to
+    /// another room when the window is too narrow for the room list.
+    fn room_head(&self, room: &Room, state: &str, cx: &Context<Self>) -> Div {
         let size = if self.compact { 40.0 } else { 44.0 };
-        div()
+        let picker = div()
+            .id("room-picker")
             .flex()
-            .flex_none()
-            .h(px(size))
+            .min_w_0()
             .items_center()
             .gap(px(12.0))
+            .pr(px(10.0))
+            .rounded(px(11.0))
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.85))
+            .role(Role::Button)
+            .aria_label(format!("{}, {state}. Switch room", room.name))
             .child(self.power_tile(size))
             .child(
                 div()
@@ -928,6 +1138,18 @@ impl Remote {
                             .child(state.to_owned()),
                     ),
             )
+            .child(
+                div()
+                    .flex_none()
+                    .child(glyph_stroke(Glyph::Down, 16.0, 2.0, self.theme.dim)),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.perform(Intent::Search, window, cx)));
+        div()
+            .flex()
+            .flex_none()
+            .h(px(size))
+            .items_center()
+            .child(with_tooltip(picker, self.hint(&Intent::Search)))
     }
 
     /// A room that is off: its activities as tiles that start them.
@@ -1142,7 +1364,7 @@ impl Remote {
                 }
             }
             View::Off => article
-                .child(self.room_head(room, "Off"))
+                .child(self.room_head(room, "Off", cx))
                 .child(self.section("START AN ACTIVITY").mt(px(if self.compact { 8.0 } else { 22.0 })).mb(px(8.0)))
                 .child(self.start_tiles(room, narrow || self.compact, cx))
                 .when(!self.compact, |article| {
@@ -1151,7 +1373,7 @@ impl Remote {
                     ).mt(px(16.0)))
                 }),
             View::Empty => article
-                .child(self.room_head(room, "No activities configured"))
+                .child(self.room_head(room, "No activities configured", cx))
                 .child(
                     self.note("Add activities to this room in the Roomie app. They appear here once Roomie reports them.")
                         .mt(px(16.0)),

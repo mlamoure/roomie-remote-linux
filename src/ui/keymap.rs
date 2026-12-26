@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use gpui::*;
 
-use super::panel::{HOLD_LIMIT, REPEATABLE};
+use super::panel::{HOLD_LIMIT, HOLDABLE, REPEATABLE};
 use super::{Intent, Overlay, Remote};
 use crate::backend::Command;
 
@@ -84,8 +84,8 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     row(
         NAVIGATE,
         "Back",
-        &["Esc", "~or", "Backspace"],
-        &[("escape", Press("Back")), ("backspace", Press("Back"))],
+        &["Backspace"],
+        &[("backspace", Press("Back"))],
     ),
     row(
         NAVIGATE,
@@ -204,6 +204,9 @@ pub(super) struct KeyState {
     /// The last key pressed (GPUI's key name), whether it is still down, and when it last
     /// went down or up.
     last: Option<(String, bool, Instant)>,
+    /// Keys that went down before `last` and have not come up yet. Their release is their own:
+    /// it does not mean `last` came up under another name.
+    earlier: Vec<String>,
     /// How soon after a release a press still counts as a repeat: REPEAT_GAP on X11. Wayland
     /// repeats never come as release and press pairs, so there a new press is always new.
     gap: Duration,
@@ -213,6 +216,7 @@ impl KeyState {
     pub(super) fn new(x11: bool) -> Self {
         Self {
             last: None,
+            earlier: Vec::new(),
             gap: if x11 { REPEAT_GAP } else { Duration::ZERO },
         }
     }
@@ -223,17 +227,33 @@ impl KeyState {
         let repeat = self.last.as_ref().is_some_and(|(last, down, at)| {
             last == key && (*down || now.saturating_duration_since(*at) < gap)
         });
+        if let Some((last, true, _)) = &self.last
+            && last != key
+            && !self.earlier.contains(last)
+        {
+            self.earlier.push(last.clone());
+        }
+        self.earlier.retain(|earlier| earlier != key);
         self.last = Some((key.to_owned(), true, now));
         repeat
     }
 
     /// `key` went up. A release under another name (Shift let go first turns `+` into `=`)
-    /// forgets the key, so it can never stay down and swallow its next press.
+    /// forgets the key, so it can never stay down and swallow its next press. The release of
+    /// a key that went down earlier and was still held leaves the last key as it is.
     pub(super) fn up(&mut self, key: &str, now: Instant) {
+        let earlier = self.earlier.len();
+        self.earlier.retain(|earlier| earlier != key);
         self.last = match self.last.take() {
             Some((last, true, _)) if last == key => Some((last, false, now)),
+            last if self.earlier.len() < earlier => last,
             _ => None,
         };
+    }
+
+    /// The last key pressed is down right now.
+    pub(super) fn is_down(&self) -> bool {
+        matches!(self.last, Some((_, true, _)))
     }
 
     /// A key is down, or was released so recently that its next press may still be a repeat.
@@ -246,6 +266,7 @@ impl KeyState {
     /// Forget every key (the window lost focus and will not see their releases).
     pub(super) fn clear(&mut self) {
         self.last = None;
+        self.earlier.clear();
     }
 }
 
@@ -310,7 +331,7 @@ fn cap(key: &str) -> &'static str {
     }
 }
 
-/// Every way to type an action `bound` accepts, deduplicated: "Esc or Backspace".
+/// Every way to type an action `bound` accepts, deduplicated: "Home or Shift Esc".
 fn keys_where(bound: impl Fn(Act) -> bool) -> String {
     let mut caps: Vec<&str> = Vec::new();
     for (key, _) in SHORTCUTS
@@ -331,7 +352,7 @@ fn keys_for(action: Act) -> String {
 }
 
 /// The keycap legend for an on-screen key. The D-pad, OK and the volume keys carry none: their
-/// face already shows the key.
+/// face already shows the key. Backspace is shortened: the whole word runs into the key's label.
 pub(super) fn legend(button: &str) -> Option<&'static str> {
     if matches!(
         button,
@@ -343,11 +364,14 @@ pub(super) fn legend(button: &str) -> Option<&'static str> {
         .iter()
         .flat_map(|shortcut| shortcut.keys)
         .find(|(_, action)| matches!(action, Press(bound) if *bound == button))
-        .map(|(key, _)| cap(key))
+        .map(|(key, _)| match *key {
+            "backspace" => "Bksp",
+            key => cap(key),
+        })
         .filter(|cap| !cap.is_empty())
 }
 
-/// Tooltip text for an on-screen button: "Back  ·  Esc or Backspace".
+/// Tooltip text for an on-screen button: "Home  ·  Home or Shift Esc".
 pub(super) fn button_hint(button: &str, available: bool) -> String {
     let label = roomie_linux::lexicon::label(button);
     if !available {
@@ -371,6 +395,10 @@ impl Remote {
         let key = &event.keystroke;
         // Every key counts here, so a repeat is known as one whatever the branch below.
         let held = self.keys.down(&key.key, Instant::now()) || event.is_held;
+        if !held {
+            // Another key went down: the one before it is up as far as a hold goes.
+            self.finish_press(true, true, cx);
+        }
         if key.modifiers.platform || key.modifiers.function {
             return;
         }
@@ -413,12 +441,22 @@ impl Remote {
             }
             return;
         }
+        // Esc is not a remote key (Back is Backspace): it only leaves the More panel.
+        if stroke == "escape" {
+            if self.more_open {
+                cx.stop_propagation();
+                if !held {
+                    self.perform(Intent::More(false), window, cx);
+                }
+            }
+            return;
+        }
         let Some(action) = lookup(&stroke) else {
             return;
         };
         cx.stop_propagation();
         if let Press(button) = action {
-            self.key_press(button, stroke == "escape", held, window, cx);
+            self.key_press(button, held, window, cx);
             return;
         }
         if held {
@@ -469,11 +507,16 @@ impl Remote {
     /// hold (and the key's pressed look) ends only once that gap passed without one.
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.keys.up(&event.keystroke.key, Instant::now());
+        // No gap to wait for on Wayland: a short press of a holdable key taps at once.
+        if !self.keys.holding(Instant::now()) {
+            self.key_released(cx);
+            return;
+        }
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(REPEAT_GAP).await;
             view.update(cx, |this, cx| {
-                if !this.keys.holding(Instant::now()) && this.key_repeat.take().is_some() {
-                    cx.notify();
+                if !this.keys.holding(Instant::now()) {
+                    this.key_released(cx);
                 }
             })
             .ok();
@@ -481,7 +524,17 @@ impl Remote {
         .detach();
     }
 
-    /// A key bound to a remote button. The first press goes out at once; while the key is held,
+    /// The key that was down is up for good: its repeat ends, and a holdable key is tapped or
+    /// let go.
+    fn key_released(&mut self, cx: &mut Context<Self>) {
+        if self.key_repeat.take().is_some() {
+            cx.notify();
+        }
+        self.finish_press(true, true, cx);
+    }
+
+    /// A key bound to a remote button. A HOLDABLE one waits for its release (`arm_press`). For
+    /// the others the first press goes out at once; while the key is held,
     /// repeatable buttons send one `Repeat` tap per OS key-repeat event, no sooner than
     /// REPEAT_DELAY after the press and REPEAT_INTERVAL after the last tap, for at most
     /// HOLD_LIMIT. The worker drops a tap while a request is in flight, so taps never queue up
@@ -490,16 +543,15 @@ impl Remote {
     fn key_press(
         &mut self,
         button: &'static str,
-        escape: bool,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
         if !held {
-            // Esc leaves the More panel before it means Back.
-            if escape && self.more_open {
-                self.perform(Intent::More(false), window, cx);
+            if HOLDABLE.contains(&button) {
+                self.key_repeat = None;
+                self.arm_press(button, true, cx);
                 return;
             }
             self.key_repeat = REPEATABLE.contains(&button).then_some((button, now, now));

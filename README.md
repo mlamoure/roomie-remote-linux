@@ -5,7 +5,7 @@ Control your TV and music from your Linux desktop using the rooms and activities
 ![Roomie Linux showing Watch Plex in the living room, with the rooms and activities on the left and navigation, playback and volume keys on the right](screenshots/remote.png)
 
 - Pick a room and an activity on the left. Keys the activity doesn't support are dimmed, and **More** lists the other buttons it supports: numbers, colour keys, DVR and other extras.
-- Use the keyboard: **arrow keys** to navigate, **Space** to play or pause, **+** and **−** for volume (hold to repeat). **Alt+1**–**9** starts an activity and **Ctrl+1**–**9** switches rooms. Press **?** to see every shortcut.
+- Use the keyboard: **arrow keys** to navigate, **Space** to play or pause, **+** and **−** for volume (hold to repeat). Hold **Enter**, **Backspace** or the other navigation keys for a long press. **Alt+1**–**9** starts an activity and **Ctrl+1**–**9** switches rooms. Press **?** to see every shortcut.
 - Press **/** or **Ctrl+K** to search rooms, activities and buttons.
 - Press **T** for a small Mini remote with playback and volume controls.
 - Light and dark follow your desktop. On **Omarchy**, the remote uses your theme's colours and font.
@@ -21,7 +21,7 @@ You’ll need a **dedicated, always-on Roomie Primary Controller** running Roomi
 
 On first launch, choose a controller found on your network or enter its address. The app remembers your choice.
 
-[Keyboard shortcuts](GUIDE.md#keyboard-controls) · [Mini remote](GUIDE.md#mini-remote) · [What's new in 0.3.0](GUIDE.md#whats-new-in-030)
+[Keyboard shortcuts](GUIDE.md#keyboard-controls) · [Mini remote](GUIDE.md#mini-remote) · [What's new in 0.4.0](GUIDE.md#whats-new-in-040)
 
 ## Activity icons
 

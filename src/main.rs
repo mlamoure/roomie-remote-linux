@@ -1,5 +1,6 @@
 mod backend;
 mod icons;
+mod instance;
 mod ui;
 
 use std::time::Duration;
@@ -34,6 +35,11 @@ fn main() {
         }
         return;
     }
+    // Launched while the app runs: its window comes forward and this launch ends here.
+    let shows = match instance::claim() {
+        instance::Launch::First(shows) => shows,
+        instance::Launch::Second => return,
+    };
     gpui_platform::application().run(|cx: &mut App| {
         gpui_component::init(cx);
         cx.on_window_closed(|cx, _| {
@@ -60,14 +66,16 @@ fn main() {
                 }
                 executor.timer(Duration::from_millis(10)).await;
             }
-            cx.update(open_window)
+            cx.update(|cx| open_window(shows, cx))
         })
         .detach();
         cx.activate(true);
     });
 }
 
-fn open_window(cx: &mut App) {
+/// Opens the window. `shows` yields whenever the app is launched again: the window then comes
+/// forward (the compositor decides how far: focused, or marked as wanting attention).
+fn open_window(shows: async_channel::Receiver<instance::Shown>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(840.0), px(680.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -84,10 +92,18 @@ fn open_window(cx: &mut App) {
         app_id: Some("io.github.mlamoure.RoomieLinux".into()),
         ..TitleBar::window_options()
     };
-    cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, |window, cx| {
         window.set_window_title("Roomie");
         let remote = cx.new(|cx| ui::Remote::new(window, cx));
         cx.new(|cx| Root::new(remote, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let window = opened.await?;
+        while let Ok(shown) = shows.recv().await {
+            window.update(cx, |_, window, _| window.activate_window())?;
+            shown.done();
+        }
+        anyhow::Ok(())
     })
     .detach_and_log_err(cx);
 }

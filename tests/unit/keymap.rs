@@ -20,7 +20,6 @@ fn documented_bindings() {
         ("j", Press("Down")),
         ("k", Press("Up")),
         ("l", Press("Right")),
-        ("escape", Press("Back")),
         ("backspace", Press("Back")),
         ("home", Press("Home")),
         ("shift-escape", Press("Home")),
@@ -59,6 +58,8 @@ fn documented_bindings() {
             .all(|(_, action)| *action != Press("ActivityOff"))
     );
     assert_eq!(lookup("#"), Some(Digit));
+    // Esc is not a remote key: it only closes dialogs and the More panel.
+    assert_eq!(lookup("escape"), None);
 }
 
 #[test]
@@ -75,14 +76,14 @@ fn strokes_use_gpui_names() {
 
 #[test]
 fn legends_and_hints_come_from_the_table() {
-    assert_eq!(legend("Back"), Some("Esc"));
+    assert_eq!(legend("Back"), Some("Bksp"));
     assert_eq!(legend("Menu"), Some("C"));
     assert_eq!(legend("ChannelUp"), Some("PgUp"));
     assert_eq!(legend("VolumeMuteToggle"), Some("M"));
     assert_eq!(legend("Up"), None);
     assert_eq!(legend("VolumeUp"), None);
     assert_eq!(legend("Red"), None);
-    assert_eq!(button_hint("Back", true), "Back  ·  Esc or Backspace");
+    assert_eq!(button_hint("Back", true), "Back  ·  Backspace");
     assert_eq!(button_hint("VolumeUp", true), "Volume up  ·  + or =");
     assert_eq!(button_hint("Home", true), "Home  ·  Home or Shift Esc");
     assert_eq!(
@@ -160,6 +161,25 @@ mod key_state {
         assert!(!keys.down("down", t + ms(10)));
         keys.up("down", t + ms(50));
         assert!(!keys.down("up", t + ms(51)));
+    }
+
+    #[test]
+    fn releasing_an_earlier_key_leaves_the_last_one_down() {
+        let (mut keys, t) = (x11(), Instant::now());
+        // Down is held, Enter goes down and stays down, Down comes up.
+        assert!(!keys.down("down", t));
+        assert!(!keys.down("enter", t + ms(100)));
+        keys.up("down", t + ms(200));
+        assert!(keys.is_down());
+        assert!(keys.holding(t + ms(300)));
+        // Enter's X11 repeats are still repeats, not new presses.
+        keys.up("enter", t + ms(700));
+        assert!(!keys.is_down());
+        assert!(keys.down("enter", t + ms(701)));
+        keys.up("enter", t + ms(900));
+        assert!(!keys.holding(t + ms(1000)));
+        // The earlier key pressed again is a new press.
+        assert!(!keys.down("down", t + ms(1100)));
     }
 
     #[test]

@@ -2,7 +2,10 @@
 # GUI test: headless Sway, the synthetic mock on 127.0.0.1 and the app, driven by a virtual keyboard
 # and pointer. Run it in the dev or test container with no network (NET=none) and a writable
 # /evidence; screenshots, the mock's requests and the app log land there.
-# Covers: first-run connect, a keyboard and a pointer press reaching the mock, search, a bare digit
+# Covers: first-run connect, a keyboard and a pointer press reaching the mock, Back on Backspace
+# (not Esc), holding a button on the device (keyboard and pointer), a second launch handing
+# over to the running app, the volume level and mute from a controller that reports them,
+# search, a bare digit
 # not starting an activity, Alt+digit starting one (and not again, nor the running one), a held key
 # acting once, a double-click on a search result not clicking through, hold-to-repeat (keyboard
 # and pointer), tooltip timing, Mini, and the local-icon fallbacks.
@@ -22,6 +25,10 @@ wait_for() {
 sent() { grep -q "$1" "$log"; }
 count() { grep -c "$1" "$log" || true; }
 at_least() { test "$(count "$1")" -ge "$2"; }
+# Requests for button $1 by kind: taps, and holds (action press).
+taps() { grep "'button': '$1'" "$log" | grep -c "'action': 'tap'" || true; }
+holds() { grep "'button': '$1'" "$log" | grep -c "'action': 'press'" || true; }
+taps_at_least() { test "$(taps "$1")" -ge "$2"; }
 # True when the screen pixel at X,Y has the colour R,G,B.
 pixel_is() {
   grim /tmp/probe.png
@@ -112,6 +119,32 @@ wtype -k Left
 wait_for "Left after held M" at_least "'button': 'Left'" 2
 test "$(count "'button': 'VolumeMuteToggle'")" -eq $((before + 1)) || { echo "held M muted more than once"; exit 1; }
 
+# Back is Backspace, and Esc is not a remote key. (Back is the mock Apple TV's Menu command.)
+before=$(taps Menu)
+wtype -k Escape
+wtype -k BackSpace
+wait_for "Back from Backspace" taps_at_least Menu $((before + 1))
+wtype -k Left
+wait_for "Left after Backspace" at_least "'button': 'Left'" 3
+test "$(taps Menu)" -eq $((before + 1)) || { echo "Esc sent Back"; exit 1; }
+
+# Holding Backspace holds the button on the controller until the key comes up: one press with
+# an auto-release, then one release, and no tap. The same with the mouse button on the Back key.
+taps=$(taps Menu)
+wtype -P BackSpace -s 1200 -p BackSpace
+wait_for "release after a keyboard hold" at_least "'action': 'release'" 1
+test "$(holds Menu)" -eq 1 || { echo "keyboard hold sent $(holds Menu) presses"; exit 1; }
+grep -q "'hold_ms': 8000" "$log" || { echo "hold without an auto-release"; exit 1; }
+pointer move 421 381
+pointer press
+sleep 1.0
+pointer release
+wait_for "release after a pointer hold" at_least "'action': 'release'" 2
+pointer move 835 675
+sleep 0.3
+test "$(holds Menu)" -eq 2 || { echo "pointer hold sent $(($(holds Menu) - 1)) presses"; exit 1; }
+test "$(taps Menu)" -eq "$taps" || { echo "a hold also tapped"; exit 1; }
+
 # A double-click on a search result runs it once; the second click must not land on the Up key
 # under the closed dialog.
 ups=$(count "'button': 'Up'")
@@ -123,7 +156,7 @@ sleep 0.4
 pointer move 552 169
 pointer dblclick
 wtype -k Left
-wait_for "Left after the double-click" at_least "'button': 'Left'" 3
+wait_for "Left after the double-click" at_least "'button': 'Left'" 4
 test "$(count "'button': 'VolumeMuteToggle'")" -eq $((mutes + 1)) || { echo "search result not run once"; exit 1; }
 test "$(count "'button': 'Up'")" -eq "$ups" || { echo "double-click clicked through"; exit 1; }
 pointer move 835 675
@@ -200,13 +233,40 @@ assert contains(full, (14, 287, 46, 319), (19, 234, 97)), "missing local PNG"
 assert full.size == mini.size and full.tobytes() != mini.tobytes()
 PYTEST
 
+# A second launch asks the running app to come forward and exits by itself: no second window.
+timeout 5 "$bin" || { echo "a second launch did not hand over to the running app"; exit 1; }
 kill -0 "$pid"
 cat "$log"
 kill "$pid" "$mock"
 wait "$mock" 2>/dev/null || true
 
+# Volume feedback, from a mock that reports it (the run above had a controller without it, and
+# its volume row looked as it always did): the level shows between the volume keys, follows a
+# volume key, and Mute lights up.
+bash "$here/shots.sh" MOCK_VOLUME=40 wait:0.8 shot:volume key:plus wait:0.8 shot:volume-up \
+  key:m wait:0.8 shot:volume-muted
+python3 - <<'PYTEST'
+from PIL import Image, ImageChops
+
+def crop(name, box):
+    return Image.open(f"/evidence/{name}.png").convert("RGB").crop(box)
+
+def changed(before, after, box):
+    delta = ImageChops.difference(crop(before, box), crop(after, box))
+    return sum(max(pixel) > 30 for pixel in delta.getdata())
+
+level = (462, 478, 528, 510)  # between the volume keys
+assert changed("full", "volume", level) > 40, "no volume level shown"
+assert changed("volume", "volume-up", level) > 5, "the level did not follow the volume key"
+mute = (646, 478, 656, 486)  # the Mute key's face, clear of its icon and legend
+assert set(crop("volume-up", mute).getdata()) != {(152, 188, 223)}, "Mute lit while not muted"
+assert set(crop("volume-muted", mute).getdata()) == {(152, 188, 223)}, "Mute did not light up"
+PYTEST
+echo "desktop.sh: volume checks passed"
+
 # X11: GPUI reports every auto-repeat there as a fresh key press (often as a release and press
-# pair). Held keys must still act once, and only the repeatable ones repeat. Needs Xvfb, openbox
+# pair). Held keys must still act once, and only the repeatable ones repeat. A second launch
+# restores the minimized window. Needs Xvfb, openbox
 # and xdotool (tests/Containerfile).
 if command -v Xvfb >/dev/null; then
   c() { grep -c "$1" /evidence/requests.txt || true; }
@@ -217,6 +277,11 @@ if command -v Xvfb >/dev/null; then
     hold:plus:1.5 sh:'test "$(c VolumeUp)" -ge 4 || { echo "X11: held + did not repeat"; exit 1; }' \
     wait:0.8 sh:'n=$(c VolumeUp); sleep 0.6; test "$(c VolumeUp)" -eq "$n" || { echo "X11: taps after release"; exit 1; }' \
     hold:t:1.5 shot:x11-mini sh:'xdotool search --name "Roomie.*Mini" >/dev/null || { echo "X11: held T did not end in Mini"; exit 1; }' \
+    hold:BackSpace:1.2 wait:0.5 sh:'test "$(c "action.: .press")" -eq 1 -a "$(c "action.: .release")" -eq 1 || { echo "X11: held Backspace sent $(c "action.: .press") holds, $(c "action.: .release") releases"; exit 1; }' \
+    key:BackSpace sh:'test "$(c "action.: .press")" -eq 1 || { echo "X11: a Backspace tap became a hold"; exit 1; }' \
+    sh:'xdotool windowminimize "$(xdotool search --onlyvisible --name "^Roomie" | head -1)"; sleep 0.6; ! xdotool search --onlyvisible --name "^Roomie" >/dev/null || { echo "X11: the window did not minimize"; exit 1; }' \
+    sh:'timeout 5 "${ROOMIE_BIN:-/app/roomie-linux}" || { echo "X11: a second launch did not hand over"; exit 1; }' \
+    wait:0.8 sh:'xdotool search --onlyvisible --name "^Roomie" >/dev/null || { echo "X11: a second launch did not restore the minimized window"; exit 1; }' \
     hold:alt+2:1.5 sh:'test "$(c ".au.:")" -eq 1 || { echo "X11: held Alt+2 started $(c ".au.:") times"; exit 1; }'
   echo "desktop.sh: X11 checks passed"
 else
