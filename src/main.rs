@@ -1,4 +1,6 @@
+mod apple_tv_preferences;
 mod backend;
+mod bridge;
 mod icons;
 mod instance;
 mod now_playing;
@@ -12,6 +14,20 @@ use gpui::{
 use gpui_component::{Root, TitleBar};
 
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--bridge"] {
+        bridge::run();
+        return;
+    }
+    if args.first().is_some_and(|arg| arg == "--tray") {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new("python3")
+            .args(["-EsB", "/app/lib/roomie-atv/desktop.py"])
+            .args(&args[1..])
+            .exec();
+        eprintln!("Cannot launch desktop helper: {error}");
+        std::process::exit(1);
+    }
     if std::env::args().skip(1).eq(["--discover"]) {
         match roomie_linux::discovery::discover() {
             Ok(found) if found.is_empty() => {
@@ -41,6 +57,9 @@ fn main() {
         instance::Launch::First(shows) => shows,
         instance::Launch::Second => return,
     };
+    if instance::request() == "quit" {
+        return;
+    }
     gpui_platform::application().run(|cx: &mut App| {
         gpui_component::init(cx);
         cx.on_window_closed(|cx, _| {
@@ -93,15 +112,24 @@ fn open_window(shows: async_channel::Receiver<instance::Shown>, cx: &mut App) {
         app_id: Some("io.github.mlamoure.RoomieLinux".into()),
         ..TitleBar::window_options()
     };
-    let opened = cx.open_window(options, |window, cx| {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opened = cx.open_window(options, move |window, cx| {
         window.set_window_title("Roomie");
         let remote = cx.new(|cx| ui::Remote::new(window, cx));
+        let request = instance::request();
+        if request != "show" {
+            remote.update(cx, |this, cx| this.external(&request, window, cx));
+        }
+        tx.send(remote.clone()).ok();
         cx.new(|cx| Root::new(remote, window, cx))
     });
     cx.spawn(async move |cx| {
         let window = opened.await?;
+        let remote = rx.try_recv()?;
         while let Ok(shown) = shows.recv().await {
-            window.update(cx, |_, window, _| window.activate_window())?;
+            window.update(cx, |_, window, cx| {
+                remote.update(cx, |this, cx| this.external(&shown.1, window, cx));
+            })?;
             shown.done();
         }
         anyhow::Ok(())

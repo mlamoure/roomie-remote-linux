@@ -35,6 +35,13 @@ def playback():
 
 
 class DataTests(unittest.TestCase):
+    def test_packaged_pairing_can_initialize_pin(self):
+        # pyatv 0.18 accepts srptools 2.x at install time but fails at PIN entry.
+        from pyatv.protocols.airplay import pairing
+
+        setup = pairing.pair_setup(pairing.AuthenticationType.HAP, None)
+        setup.srp.step1("0000")
+
     def test_limits_addresses_to_private_ipv4(self):
         for address in ("10.1.2.3", "172.19.9.9", "192.168.3.4"):
             self.assertEqual(local_address(address), IPv4Address(address))
@@ -53,7 +60,7 @@ class DataTests(unittest.TestCase):
         result = snapshot(atv, playing)
         self.assertEqual(result, {
             "app": "TV", "title": "Episode", "series": "Series", "artist": "",
-            "season": 3, "episode": None, "playing": True, "position": 60,
+            "season": 3, "episode": None, "live": False, "playing": True, "position": 60,
             "duration": 60, "can_seek": False,
         })
 

@@ -43,8 +43,10 @@ files="$work/app/files"
 mkdir -p "$files/lib/python3.14/site-packages"
 cp -a /wheels/. "$files/lib/python3.14/site-packages/"
 install -Dm755 packaging/flatpak/roomie-atv "$files/bin/roomie-atv"
-install -Dm644 -t "$files/lib/roomie-atv" helper/roomie_atv.py helper/roomie_secrets.py
+install -Dm644 -t "$files/lib/roomie-atv" helper/roomie_atv.py helper/roomie_secrets.py helper/desktop.py
 flatpak build-finish --command=roomie-linux \
+  --own-name=org.mpris.MediaPlayer2.RoomieLinux --own-name=io.github.mlamoure.RoomieLinux.Tray \
+  --talk-name=org.kde.StatusNotifierWatcher \
   --socket=wayland --socket=fallback-x11 --share=ipc --device=dri \
   --share=network --filesystem='~/.local/state/omarchy:ro' "$work/app"
 # Docker isolates the local icon validator. Nested bubblewrap needs extra host privileges.

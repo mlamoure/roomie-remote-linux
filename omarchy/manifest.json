@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "roomie.remote",
+  "name": "Roomie Remote",
+  "version": "0.6.0",
+  "description": "Roomie Remote quick controls and Now Playing",
+  "kinds": ["bar-widget"],
+  "entryPoints": {"barWidget": "BarWidget.qml"},
+  "barWidget": {
+    "displayName": "Roomie",
+    "description": "Quick controls for rooms, playback, and volume",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

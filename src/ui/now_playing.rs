@@ -1,12 +1,11 @@
-#[path = "apple_tv_preferences.rs"]
-mod preferences;
-use preferences::Preferences;
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use crate::apple_tv_preferences::Preferences;
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{Input, InputEvent, InputState};
 
+use super::glyphs::{Glyph, glyph};
 use super::{Intent, Overlay, Remote};
 use crate::now_playing::{Phase, Player, Snapshot};
 
@@ -17,6 +16,7 @@ pub(super) enum Action {
     DismissSession,
     DismissAlways,
     Pair,
+    Reconnect,
     OpenPin,
     SubmitPin,
     Cancel,
@@ -32,6 +32,7 @@ impl Action {
             Self::DismissSession => "Hide until Roomie Linux closes",
             Self::DismissAlways => "Hide the pairing prompt for this Apple TV",
             Self::Pair => "Pair Apple TV",
+            Self::Reconnect => "Retry Apple TV connection",
             Self::OpenPin => "Enter PIN",
             Self::SubmitPin => "Connect",
             Self::Cancel => "Cancel pairing",
@@ -51,6 +52,11 @@ pub(super) struct NowPlaying {
     artwork: Option<Arc<Image>>,
     pin: Entity<InputState>,
     submitting_pin: bool,
+    pairing: bool,
+    forgetting: bool,
+    seek_preview: Option<u64>,
+    media_revision: usize,
+    previous_fill: Option<f32>,
 }
 
 impl NowPlaying {
@@ -84,6 +90,11 @@ impl NowPlaying {
             artwork: None,
             pin,
             submitting_pin: false,
+            pairing: false,
+            forgetting: false,
+            seek_preview: None,
+            media_revision: 0,
+            previous_fill: None,
         }
     }
 }
@@ -125,6 +136,64 @@ fn secondary_text(snapshot: &Snapshot) -> String {
     }
 }
 
+fn has_media(snapshot: &Snapshot) -> bool {
+    snapshot.phase == Phase::Connected
+        && (snapshot.playing
+            || snapshot.live
+            || !snapshot.title.is_empty()
+            || !snapshot.series.is_empty()
+            || !snapshot.artist.is_empty()
+            || snapshot.position.is_some_and(|seconds| seconds > 0)
+            || snapshot.duration.is_some_and(|seconds| seconds > 0)
+            || snapshot.artwork.is_some())
+}
+
+fn same_media(a: &Snapshot, b: &Snapshot) -> bool {
+    (
+        a.phase, &a.app, &a.title, &a.series, &a.artist, a.season, a.episode, a.duration,
+    ) == (
+        b.phase, &b.app, &b.title, &b.series, &b.artist, b.season, b.episode, b.duration,
+    )
+}
+
+fn playback_fill(snapshot: &Snapshot) -> Option<f32> {
+    let total = snapshot.duration.filter(|&seconds| seconds > 0)?;
+    Some(snapshot.position?.min(total) as f32 / total as f32)
+}
+
+fn finish_time(now: &jiff::Zoned, remaining: u64) -> Option<String> {
+    let end = now.checked_add(Duration::from_secs(remaining)).ok()?;
+    Some(end.strftime("%-I:%M %p").to_string())
+}
+
+// The helper can send arbitrary text. Only published, fixed messages are displayed.
+fn diagnostic(message: &str) -> &'static str {
+    match message {
+        "Make sure your desktop keyring is available and unlocked, then try again." => {
+            "Unlock your desktop keyring, then reconnect."
+        }
+        "Apple TV is unavailable. Check that it is awake and on your local network." => {
+            "Check that the Apple TV is awake and on your local network. Roomie is retrying."
+        }
+        "Apple TV rejected the saved pairing. Pair it again."
+        | "The Apple TV at this address has changed. Pair it again." => {
+            "The saved pairing was rejected. Pair this Apple TV again."
+        }
+        "The PIN expired. Start pairing again." => "The PIN expired. Start pairing again.",
+        "Pairing failed. Check Apple TV’s AirPlay settings and try pairing again." => {
+            "Check Apple TV’s AirPlay access settings, then pair again."
+        }
+        "This Apple TV does not provide an AirPlay PIN."
+        | "This Apple TV does not offer Now Playing over AirPlay." => {
+            "This Apple TV did not offer the AirPlay services needed for Now Playing."
+        }
+        "The Apple TV connection stopped. Trying again…" => {
+            "The connection stopped. Roomie is retrying."
+        }
+        _ => "Apple TV Now Playing is unavailable. Try reconnecting or pairing again.",
+    }
+}
+
 fn same_text(a: &Snapshot, b: &Snapshot) -> bool {
     a.device_key == b.device_key
         && (
@@ -133,9 +202,9 @@ fn same_text(a: &Snapshot, b: &Snapshot) -> bool {
             b.phase, &b.device, &b.message, &b.app, &b.title, &b.series, &b.artist,
         )
         && (
-            a.season, a.episode, a.playing, a.position, a.duration, a.can_seek,
+            a.season, a.episode, a.playing, a.position, a.duration, a.can_seek, a.live,
         ) == (
-            b.season, b.episode, b.playing, b.position, b.duration, b.can_seek,
+            b.season, b.episode, b.playing, b.position, b.duration, b.can_seek, b.live,
         )
 }
 
@@ -173,6 +242,10 @@ impl Remote {
         self.player.snapshot = Snapshot::default();
         self.player.artwork = None;
         self.player.submitting_pin = false;
+        self.player.pairing = false;
+        self.player.forgetting = false;
+        self.player.seek_preview = None;
+        self.player.previous_fill = None;
         self.close_player_dialog(window, cx);
         cx.notify();
     }
@@ -192,6 +265,40 @@ impl Remote {
             return;
         }
         let phase_changed = previous.phase != snapshot.phase;
+        if !same_media(previous, &snapshot) {
+            self.player.media_revision = self.player.media_revision.wrapping_add(1);
+            self.player.seek_preview = None;
+            self.player.previous_fill = None;
+        } else if previous.position != snapshot.position {
+            self.player.previous_fill = playback_fill(previous).filter(|_| {
+                previous
+                    .position
+                    .zip(snapshot.position)
+                    .is_some_and(|(old, new)| snapshot.playing && new >= old && new - old <= 3)
+            });
+        }
+        if phase_changed {
+            match snapshot.phase {
+                Phase::Connected if self.player.pairing => {
+                    self.player.pairing = false;
+                    crate::bridge::pairing_changed();
+                }
+                Phase::Available if self.player.forgetting => {
+                    self.player.forgetting = false;
+                    crate::bridge::pairing_changed();
+                }
+                Phase::Error => {
+                    self.player.forgetting = false;
+                    if self.player.pairing {
+                        self.notice(format!(
+                            "{} Open Integrations to retry.",
+                            diagnostic(&snapshot.message)
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         if !same_artwork {
             self.player.artwork = snapshot.artwork.as_ref().and_then(|bytes| {
                 let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -209,8 +316,7 @@ impl Remote {
             self.player.submitting_pin = false;
             match self.player.snapshot.phase {
                 Phase::Pin
-                    if self.overlay == Some(Overlay::AppleTvPin)
-                        || self.overlay.is_none() && !self.compact =>
+                    if self.overlay == Some(Overlay::AppleTvPin) || self.overlay.is_none() =>
                 {
                     self.open_pin(window, cx);
                 }
@@ -224,14 +330,7 @@ impl Remote {
                 _ => {}
             }
         }
-        if !self.compact
-            || matches!(
-                self.overlay,
-                Some(Overlay::AppleTvPin | Overlay::AppleTvForget)
-            )
-        {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     fn open_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,9 +398,20 @@ impl Remote {
             {
                 self.overlay = None;
                 self.guard_pointer();
+                self.player.pairing = true;
                 self.player.backend.pair();
             }
-            Action::OpenPin if self.overlay.is_none() && phase == Phase::Pin => {
+            Action::Reconnect if settings && phase == Phase::Error => {
+                self.player.backend.select(None);
+                let target = self
+                    .player
+                    .target
+                    .as_ref()
+                    .map(|(host, _, activity)| (host.as_str(), activity.as_str()));
+                self.player.backend.select(target);
+                self.player.snapshot = Snapshot::default();
+            }
+            Action::OpenPin if (settings || self.overlay.is_none()) && phase == Phase::Pin => {
                 self.open_pin(window, cx)
             }
             Action::SubmitPin
@@ -321,19 +431,20 @@ impl Remote {
             }
             Action::Cancel
                 if self.overlay == Some(Overlay::AppleTvPin)
-                    || self.overlay.is_none() && matches!(phase, Phase::Pairing | Phase::Pin) =>
+                    || (settings || self.overlay.is_none())
+                        && matches!(phase, Phase::Pairing | Phase::Pin) =>
             {
+                self.player.pairing = false;
                 self.player.backend.cancel();
                 self.close_player_dialog(window, cx);
             }
-            Action::OpenForget
-                if (settings || self.overlay.is_none())
-                    && matches!(phase, Phase::Connected | Phase::Error) =>
-            {
+            Action::OpenForget if settings && matches!(phase, Phase::Connected | Phase::Error) => {
                 self.end_holds();
                 self.overlay = Some(Overlay::AppleTvForget);
             }
             Action::Forget if self.overlay == Some(Overlay::AppleTvForget) => {
+                self.player.pairing = false;
+                self.player.forgetting = true;
                 self.player.backend.forget();
                 self.close_player_dialog(window, cx);
             }
@@ -377,160 +488,147 @@ impl Remote {
             .child(label)
     }
 
-    pub(super) fn showing_media(&self) -> bool {
-        self.player.snapshot.phase == Phase::Connected
+    pub(super) fn transport_face(&self) -> (&'static str, Glyph) {
+        let snapshot = &self.player.snapshot;
+        if has_media(snapshot) {
+            if snapshot.playing {
+                ("Pause", Glyph::Pause)
+            } else {
+                ("Play", Glyph::Play)
+            }
+        } else {
+            ("Play or pause", Glyph::PlayPause)
+        }
     }
 
     pub(super) fn now_playing_card(&self, cx: &Context<Self>) -> Option<Div> {
         let s = &self.player.snapshot;
-        if s.phase == Phase::Hidden
-            || (s.phase == Phase::Available && self.player.prefs.dismissed(&s.device_key))
-        {
-            return None;
-        }
         let theme = &self.theme;
-        let connected = s.phase == Phase::Connected;
-        let heading = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.0))
-                    .text_color(theme.dim)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if connected {
-                        "NOW PLAYING"
-                    } else {
-                        "APPLE TV NOW PLAYING"
-                    }),
-            );
-        let heading = match s.phase {
-            Phase::Available => heading.child(self.player_button(
-                "apple-tv-pair",
-                "Pair Apple TV",
-                Action::Pair,
-                true,
-                cx,
-            )),
-            Phase::Connected => heading.child(self.player_button(
-                "apple-tv-disconnect",
-                "Disconnect",
-                Action::OpenForget,
-                false,
-                cx,
-            )),
-            Phase::Pairing => heading.child(self.player_button(
-                "apple-tv-cancel",
-                "Cancel",
-                Action::Cancel,
-                false,
-                cx,
-            )),
-            Phase::Pin => heading
-                .child(self.player_button("apple-tv-pin", "Enter PIN", Action::OpenPin, true, cx))
-                .child(self.player_button("apple-tv-cancel", "Cancel", Action::Cancel, false, cx)),
-            Phase::Error => heading
-                .child(self.player_button(
-                    "apple-tv-forget-open",
-                    "Forget pairing",
-                    Action::OpenForget,
-                    false,
-                    cx,
-                ))
-                .child(self.player_button(
-                    "apple-tv-retry",
-                    "Retry pairing",
-                    Action::Pair,
-                    true,
-                    cx,
-                )),
-            Phase::Hidden => heading,
-        };
         let card = div()
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .w_full()
-            .max_w(px(520.0))
+            .max_w(px(380.0))
             .mx_auto()
-            .mb(px(if connected { 8.0 } else { 14.0 }))
+            .mt(px(14.0))
             .p(px(10.0))
             .bg(theme.chrome)
             .border_1()
             .border_color(theme.line)
-            .rounded(px(10.0))
-            .child(heading)
-            .when(!s.message.is_empty(), |card| {
+            .rounded(px(10.0));
+        if has_media(s) {
+            return Some(card.child(self.playback_details(cx).with_animation(
+                ("media", self.player.media_revision),
+                Animation::new(Duration::from_millis(160)),
+                |row, delta| row.opacity(0.65 + delta * 0.35),
+            )));
+        }
+        let label = |text| div().text_size(px(12.0)).text_color(theme.dim).child(text);
+        let cancel = || self.player_button("apple-tv-cancel", "Cancel", Action::Cancel, false, cx);
+        match s.phase {
+            Phase::Available if !self.player.prefs.dismissed(&s.device_key) => Some(
                 card.child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(if s.phase == Phase::Error {
-                            theme.warn
-                        } else {
-                            theme.dim
-                        })
-                        .child(s.message.clone()),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(label("Show media from Apple TV"))
+                        .child(self.player_button(
+                            "apple-tv-pair",
+                            "Pair Apple TV",
+                            Action::Pair,
+                            true,
+                            cx,
+                        )),
                 )
-            });
-        if s.phase == Phase::Available {
-            let row = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(theme.dim)
-                        .child(s.device.clone()),
-                )
-                .child(self.player_button(
-                    "hide-pair",
-                    "Don’t show again",
-                    Action::DismissAlways,
-                    false,
-                    cx,
-                ))
-                .child(self.player_button("dismiss-pair", "×", Action::DismissSession, false, cx));
-            Some(card.child(row))
-        } else if connected {
-            Some(card.child(self.playback_details(cx)))
-        } else {
-            Some(card.when(!s.device.is_empty(), |card| {
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.dim)
+                                .child(s.device.clone()),
+                        )
+                        .child(self.player_button(
+                            "hide-pair",
+                            "Don’t show again",
+                            Action::DismissAlways,
+                            false,
+                            cx,
+                        ))
+                        .child(self.player_button(
+                            "dismiss-pair",
+                            "×",
+                            Action::DismissSession,
+                            false,
+                            cx,
+                        )),
+                ),
+            ),
+            Phase::Pairing => Some(
                 card.child(
                     div()
-                        .text_size(px(11.0))
-                        .text_color(theme.dim)
-                        .truncate()
-                        .child(s.device.clone()),
-                )
-            }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(label("Pairing Apple TV…"))
+                        .child(cancel()),
+                ),
+            ),
+            Phase::Pin => Some(
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(label("Apple TV is ready to pair"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(6.0))
+                                .child(self.player_button(
+                                    "apple-tv-pin",
+                                    "Enter PIN",
+                                    Action::OpenPin,
+                                    true,
+                                    cx,
+                                ))
+                                .child(cancel()),
+                        ),
+                ),
+            ),
+            _ => None,
         }
     }
 
     fn playback_details(&self, cx: &Context<Self>) -> Div {
         let s = &self.player.snapshot;
         let theme = &self.theme;
-        let secondary = secondary_text(s);
-        let state = if s.playing {
-            "Playing"
-        } else if !s.title.is_empty() || s.position.is_some() {
-            "Paused"
+        let mut secondary = secondary_text(s);
+        let title = if !s.title.is_empty() {
+            s.title.clone()
+        } else if !secondary.is_empty() {
+            std::mem::take(&mut secondary)
         } else {
-            ""
+            "Apple TV".into()
+        };
+        let state = if s.live {
+            "Live"
+        } else if s.playing {
+            "Playing"
+        } else {
+            "Paused"
         };
         let app_and_state = if s.app.is_empty() {
             state.to_owned()
-        } else if state.is_empty() {
-            s.app.clone()
         } else {
             format!("{} · {state}", s.app)
         };
@@ -540,24 +638,20 @@ impl Remote {
             .flex_1()
             .min_w_0()
             .gap(px(2.0))
-            .when(!app_and_state.is_empty(), |text| {
-                text.child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(theme.dim)
-                        .child(app_and_state),
-                )
-            })
-            .when(!s.title.is_empty(), |text| {
-                text.child(
-                    div()
-                        .truncate()
-                        .text_size(px(15.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(s.title.clone()),
-                )
-            })
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(if s.live { theme.accent } else { theme.dim })
+                    .child(app_and_state),
+            )
             .when(!secondary.is_empty(), |text| {
                 text.child(
                     div()
@@ -568,46 +662,96 @@ impl Remote {
                 )
             })
             .children(self.playback_timing(cx));
+        let ink = theme.dim;
+        let fallback = move || {
+            div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(glyph(Glyph::Tv, 24.0, ink))
+                .into_any_element()
+        };
+        let artwork = self
+            .player
+            .artwork
+            .clone()
+            .map_or_else(fallback, |artwork| {
+                img(artwork)
+                    .object_fit(ObjectFit::Cover)
+                    .size_full()
+                    .with_fallback(fallback)
+                    .with_loading(fallback)
+                    .into_any_element()
+            });
         div()
             .flex()
             .items_center()
             .gap(px(10.0))
-            .when_some(self.player.artwork.clone(), |row, artwork| {
-                row.child(
-                    img(artwork)
-                        .object_fit(ObjectFit::Cover)
-                        .size(px(60.0))
-                        .flex_none()
-                        .rounded(px(7.0)),
-                )
-            })
+            .child(
+                div()
+                    .size(px(60.0))
+                    .flex_none()
+                    .rounded(px(7.0))
+                    .overflow_hidden()
+                    .bg(theme.raised)
+                    .child(artwork),
+            )
             .child(text)
     }
 
     fn playback_timing(&self, cx: &Context<Self>) -> Option<Div> {
         let s = &self.player.snapshot;
         let duration = s.duration.filter(|&seconds| seconds > 0);
-        if s.position.is_none() && duration.is_none() {
+        if s.live || s.position.is_none() && duration.is_none() {
             return None;
         }
         let position = s
             .position
             .map(|position| duration.map_or(position, |duration| position.min(duration)));
         let theme = &self.theme;
+        let remaining = position
+            .zip(duration)
+            .map(|(position, duration)| duration - position);
+        let ends = remaining
+            .filter(|&seconds| s.playing && seconds > 0)
+            .and_then(|seconds| finish_time(&jiff::Zoned::now(), seconds));
+        let preview = self
+            .player
+            .seek_preview
+            .filter(|_| s.can_seek && self.overlay.is_none());
         let times = div()
             .flex()
             .justify_between()
+            .gap(px(4.0))
             .text_size(px(10.0))
             .text_color(theme.dim)
-            .child(position.map(clock).unwrap_or_default())
-            .children(duration.map(|duration| match position {
-                Some(position) => format!("−{}", clock(duration - position)),
-                None => clock(duration),
+            .child(div().truncate().child(if let Some(seconds) = preview {
+                format!("Seek to {}", clock(seconds))
+            } else {
+                position.map(clock).unwrap_or_default()
+            }))
+            .child(div().truncate().child(match (remaining, duration, ends) {
+                (Some(left), _, Some(end)) => format!("−{} · Ends {end}", clock(left)),
+                (Some(left), _, None) => format!("−{}", clock(left)),
+                (None, Some(total), _) => clock(total),
+                _ => String::new(),
             }));
         let Some(duration) = duration else {
             return Some(times);
         };
-        let fill = position.unwrap_or(0) as f32 / duration as f32;
+        let fill = playback_fill(s).unwrap_or(0.0);
+        let bar = div().h_full().bg(theme.accent);
+        let bar = if let Some(previous) = self.player.previous_fill {
+            bar.with_animation(
+                ("playback-fill", position.unwrap_or_default() as usize),
+                Animation::new(Duration::from_millis(220)),
+                move |bar, delta| bar.w(relative(previous + (fill - previous) * delta)),
+            )
+            .into_any_element()
+        } else {
+            bar.w(relative(fill)).into_any_element()
+        };
         let track = div()
             .id("apple-tv-progress")
             .aria_min_numeric_value(0.0)
@@ -626,14 +770,24 @@ impl Remote {
                     .rounded_full()
                     .bg(theme.line)
                     .overflow_hidden()
-                    .child(div().w(relative(fill)).h_full().bg(theme.accent)),
-            );
+                    .child(bar),
+            )
+            .when_some(preview, |track, preview| {
+                track.child(
+                    div()
+                        .absolute()
+                        .left(relative(preview as f32 / duration as f32))
+                        .size(px(8.0))
+                        .ml(px(-4.0))
+                        .rounded_full()
+                        .bg(theme.text),
+                )
+            });
         let track = if s.can_seek {
             let bounds = Rc::new(Cell::new(Bounds::default()));
             let measured = bounds.clone();
-            let title = s.title.clone();
-            let app = s.app.clone();
-            let target = self.player.target.clone();
+            let position_on_track = bounds.clone();
+            let revision = self.player.media_revision;
             track
                 .child(
                     canvas(move |bounds, _, _| measured.set(bounds), |_, (), _, _| {})
@@ -643,6 +797,23 @@ impl Remote {
                 .role(Role::Slider)
                 .aria_label("Seek Apple TV playback")
                 .cursor_pointer()
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    let bounds = position_on_track.get();
+                    let preview = seek_seconds(
+                        f32::from(event.position.x - bounds.origin.x),
+                        f32::from(bounds.size.width),
+                        duration,
+                    );
+                    if this.overlay.is_none() && this.player.seek_preview != preview {
+                        this.player.seek_preview = preview;
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if !hovered && this.player.seek_preview.take().is_some() {
+                        cx.notify();
+                    }
+                }))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
                     let s = &this.player.snapshot;
                     if this.overlay.is_some()
@@ -650,9 +821,8 @@ impl Remote {
                         || !s.can_seek
                         || s.phase != Phase::Connected
                         || s.duration != Some(duration)
-                        || s.title != title
-                        || s.app != app
-                        || this.player.target != target
+                        || s.live
+                        || this.player.media_revision != revision
                         || matches!(event, ClickEvent::Keyboard(_))
                     {
                         return;
@@ -728,12 +898,9 @@ impl Remote {
             );
         }
         if !prefs.disabled {
-            if s.phase != Phase::Hidden && !prefs.dismissed(&s.device_key) {
-                let controls = match s.phase {
-                    Phase::Available => Some(("Pair", Action::Pair)),
-                    Phase::Connected | Phase::Error => Some(("Manage", Action::OpenForget)),
-                    _ => None,
-                };
+            if s.phase != Phase::Hidden
+                && (s.phase != Phase::Available || !prefs.dismissed(&s.device_key))
+            {
                 let status = match s.phase {
                     Phase::Connected => "Connected",
                     Phase::Available => "Not paired",
@@ -742,17 +909,86 @@ impl Remote {
                 };
                 content = content.child(
                     row()
-                        .child(name(s.device.clone()))
+                        .child(name(if s.phase == Phase::Error {
+                            "Current Apple TV".into()
+                        } else {
+                            s.device.clone()
+                        }))
                         .child(
                             div()
                                 .text_color(theme.dim)
                                 .text_size(px(11.0))
                                 .child(status),
-                        )
-                        .when_some(controls, |r, (label, action)| {
-                            r.child(self.player_button("manage-current", label, action, false, cx))
-                        }),
+                        ),
                 );
+                let actions = div().flex().flex_wrap().gap(px(6.0));
+                content = match s.phase {
+                    Phase::Available => content.child(actions.child(self.player_button(
+                        "pair-current",
+                        "Pair",
+                        Action::Pair,
+                        true,
+                        cx,
+                    ))),
+                    Phase::Connected => content.child(actions.child(self.player_button(
+                        "disconnect-current",
+                        "Disconnect",
+                        Action::OpenForget,
+                        false,
+                        cx,
+                    ))),
+                    Phase::Error => content
+                        .child(
+                            div()
+                                .text_color(theme.warn)
+                                .text_size(px(12.0))
+                                .child(diagnostic(&s.message)),
+                        )
+                        .child(
+                            actions
+                                .child(self.player_button(
+                                    "reconnect-current",
+                                    "Reconnect",
+                                    Action::Reconnect,
+                                    true,
+                                    cx,
+                                ))
+                                .child(self.player_button(
+                                    "pair-current",
+                                    "Pair again",
+                                    Action::Pair,
+                                    false,
+                                    cx,
+                                ))
+                                .child(self.player_button(
+                                    "disconnect-current",
+                                    "Disconnect",
+                                    Action::OpenForget,
+                                    false,
+                                    cx,
+                                )),
+                        ),
+                    Phase::Pairing | Phase::Pin => content.child(
+                        actions
+                            .when(s.phase == Phase::Pin, |actions| {
+                                actions.child(self.player_button(
+                                    "pin-current",
+                                    "Enter PIN",
+                                    Action::OpenPin,
+                                    true,
+                                    cx,
+                                ))
+                            })
+                            .child(self.player_button(
+                                "cancel-current",
+                                "Cancel",
+                                Action::Cancel,
+                                false,
+                                cx,
+                            )),
+                    ),
+                    Phase::Hidden => content,
+                };
             } else if s.phase == Phase::Hidden {
                 content = content.child(
                     div()
@@ -885,7 +1121,7 @@ impl Remote {
                 cx,
             ));
         self.player_dialog("Forget Apple TV pairing?",
-            div().text_color(self.theme.dim).child("Remove the saved pairing for this Apple TV. You can pair it again from Now Playing."),
+            div().text_color(self.theme.dim).child("Remove the saved pairing for this Apple TV. You can pair it again in Integrations."),
             buttons)
     }
 }

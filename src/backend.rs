@@ -81,7 +81,7 @@ pub(crate) fn config_path() -> Result<PathBuf> {
     Ok(base.join("roomie-linux/controller"))
 }
 
-fn configured() -> Result<String> {
+pub(crate) fn configured() -> Result<String> {
     if let Ok(host) = env::var("ROOMIE_HOST") {
         return Ok(host);
     }
@@ -626,3 +626,32 @@ pub fn check() -> Result<()> {
 #[cfg(test)]
 #[path = "../tests/unit/backend.rs"]
 mod tests;
+
+/// Volumes by the id of the room they belong to. The controller names the room by its id,
+/// or by its name when it sends no id. Left out: a room this app does not list, and a room
+/// named twice (two answers for one room say nothing certain about either).
+pub fn by_room(
+    available: &[Room],
+    volumes: Vec<RoomVolume>,
+) -> std::collections::HashMap<String, roomie_linux::Volume> {
+    let mut rooms = std::collections::HashMap::new();
+    let mut twice = Vec::new();
+    for entry in volumes {
+        let room = match (&entry.room_id, &entry.room_name) {
+            (Some(id), _) => available.iter().find(|room| &room.id == id),
+            (None, Some(name)) => available
+                .iter()
+                .find(|room| room.name.eq_ignore_ascii_case(name)),
+            (None, None) => None,
+        };
+        if let Some(room) = room
+            && rooms.insert(room.id.clone(), entry.volume).is_some()
+        {
+            twice.push(room.id.clone());
+        }
+    }
+    for room in twice {
+        rooms.remove(&room);
+    }
+    rooms
+}
