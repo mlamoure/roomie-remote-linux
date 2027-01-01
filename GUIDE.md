@@ -66,6 +66,27 @@ The left side lists your **rooms** (a filled dot means the room is on, with the 
 
 If the controller stops answering, or isn't reachable when the app starts (a laptop may start before its Wi-Fi), the remote shows **Can't reach the controller** with the time it stopped answering. It tries again every 5 seconds and counts down; **Retry now** tries at once and **Change controller** opens the setup page. The keys are paused and nothing waits to be sent: a press or start made as the connection drops is reported as not sent, and nothing is sent when the controller comes back. When the controller answers again, the remote returns by itself.
 
+## Apple TV Now Playing
+
+In the Flatpak, select a room with a running Apple TV activity and choose **Pair Apple TV** in the full remote. Enter the four digits shown on the Apple TV. The app uses the playback button mapping to find the right player, even when another room shares it. Pair each player once per desktop and controller. Your desktop keyring protects the pairing.
+
+Choose **×** to hide the pairing prompt until you quit the app, or **Don’t show again** to keep it hidden for this Apple TV across activities and restarts. Open the **Integrations** gear in the full remote (**Ctrl+I**) and choose **Enable** next to a hidden player to restore its prompt. You can pair or manage the current player here. Turn **Apple TV Now Playing** off to stop all Apple TV connections without removing pairings or changing prompt preferences.
+
+When the streaming app supplies them, the remote shows artwork, title, episode information, elapsed time and time left. Click the progress bar to jump when seeking is available. Live streams and some apps omit timing or artwork. Regular controls work without pairing. Choose **Disconnect**, then **Forget pairing** to remove a saved pairing.
+
+The desktop needs network access to the player and a working Secret portal. If pairing fails, check AirPlay access, unlock your keyring and retry. The Flatpak includes [pyatv](https://pyatv.dev/). Native installs without a helper keep the standard remote.
+
+## Activity icons
+
+The activity list, the remote's title and search use the icon ID from Roomie, so renaming an activity keeps its icon. The app includes six symbols and 380 short text badges. A play symbol covers unknown or missing IDs.
+
+To override a symbol or add a new one, place a PNG named after the exact icon ID (for example, `logo-appletv.png`) in the appropriate folder and restart the app. Roomie reports this ID in the activity’s `ic` field under `/rooms`.
+
+- Flatpak uses `~/.var/app/io.github.mlamoure.RoomieLinux/config/roomie-linux/icons/`.
+- Native installations use `$XDG_CONFIG_HOME/roomie-linux/icons/`, normally `~/.config/roomie-linux/icons/`.
+
+Use a square PNG at least 88 pixels wide for sharp results. Icons load locally and require no extra network requests.
+
 ## Keyboard controls
 
 Press **?** in the app to see this table. Hover over a button for 0.7 seconds to see its action and shortcut.
@@ -109,7 +130,14 @@ Quick Controls are included in the Flatpak. Set up the controller in the full re
 
 ### Omarchy bar
 
-From a Roomie Linux source checkout, install the bar widget in your Omarchy configuration.
+Download the Omarchy widget archive alongside the Flatpak from [GitHub Releases](https://github.com/mlamoure/roomie-remote-linux/releases/latest). In your download folder, run
+
+```sh
+mkdir -p ~/.config/omarchy/plugins
+tar -xzf roomie-linux-0.6.0-omarchy.tar.gz -C ~/.config/omarchy/plugins
+```
+
+If you have a source checkout, you can install the same widget from the repository root.
 
 ```sh
 mkdir -p ~/.config/omarchy/plugins/roomie.remote
