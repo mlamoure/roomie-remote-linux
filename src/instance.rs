@@ -2,7 +2,7 @@
 // forward, then exits. A lock file says whether an instance runs (the kernel drops the lock when
 // the process ends, however it ends); a socket beside it carries the request.
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -18,7 +18,23 @@ pub enum Launch {
 }
 
 /// A later launch, waiting to hear that the window came forward.
-pub struct Shown(mpsc::Sender<()>);
+pub struct Shown(mpsc::Sender<()>, pub String);
+
+pub fn request() -> String {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--quit") => "quit".into(),
+        Some("--settings") => "settings".into(),
+        Some("--room") => format!("room {}", args.next().unwrap_or_default()),
+        _ => "show".into(),
+    }
+}
+
+pub fn window_open() -> bool {
+    directory()
+        .and_then(|dir| File::open(dir.join(format!("{}.lock", name()))).ok())
+        .is_some_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
+}
 
 impl Shown {
     /// The window came forward: the other launch can end.
@@ -110,9 +126,18 @@ fn listen(listener: UnixListener, _lock: File, shows: Sender<Shown>, wait: Durat
         let Ok(mut stream) = stream else { continue };
         stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
         let mut line = String::new();
-        if BufReader::new(&stream).read_line(&mut line).is_ok() && line.trim() == "show" {
+        if BufReader::new(&stream)
+            .take(1024)
+            .read_line(&mut line)
+            .is_ok()
+            && line.ends_with('\n')
+            && (matches!(line.trim(), "show" | "settings" | "quit") || line.starts_with("room "))
+        {
             let (shown, done) = mpsc::channel();
-            if shows.send_blocking(Shown(shown)).is_err() {
+            if shows
+                .send_blocking(Shown(shown, line.trim().to_string()))
+                .is_err()
+            {
                 break;
             }
             // No answer when the window did not come forward: that launch then opens its own.
@@ -134,7 +159,7 @@ fn ask(socket: &Path, deadline: Instant) -> bool {
         .max(Duration::from_millis(100));
     stream.set_read_timeout(Some(left)).ok();
     let mut answer = String::new();
-    stream.write_all(b"show\n").is_ok()
+    writeln!(stream, "{}", request()).is_ok()
         && BufReader::new(&stream).read_line(&mut answer).is_ok()
         && answer.trim() == "ok"
 }

@@ -1,5 +1,5 @@
 // The remote panel: title row, key bank, the More panel, room states (off, no activities,
-// starting, unlisted) and the Mini layout. Key presses, the keyboard flash, mouse
+// starting, unlisted). Key presses, the keyboard flash, mouse
 // hold-to-repeat and holding a button on the device live here too, so every key draws its
 // pressed look from one place.
 use std::time::{Duration, Instant};
@@ -100,21 +100,14 @@ impl Remote {
     /// What a hold-to-repeat depends on: the selected room, what it runs, and which keys are on
     /// screen. None while a repeat must not go out at all (offline, a dialog or the setup page
     /// open, the window not focused, a start pending).
-    pub(super) fn hold_context(&self) -> Option<(String, Option<String>, bool, bool)> {
+    pub(super) fn hold_context(&self) -> Option<(String, Option<String>, bool)> {
         let room = self.room()?;
         (self.online
             && self.offline_since.is_none()
             && self.overlay.is_none()
             && self.active
             && !self.starting(room))
-        .then(|| {
-            (
-                room.id.clone(),
-                room.current.clone(),
-                self.more_open,
-                self.compact,
-            )
-        })
+        .then(|| (room.id.clone(), room.current.clone(), self.more_open))
     }
 
     /// A HOLDABLE key went down (`keyboard`: on the keyboard, otherwise under the
@@ -182,7 +175,7 @@ impl Remote {
         &mut self,
         button: &'static str,
         at: Instant,
-        context: &Option<(String, Option<String>, bool, bool)>,
+        context: &Option<(String, Option<String>, bool)>,
     ) -> Option<bool> {
         let Some(press) = self
             .long_press
@@ -499,13 +492,12 @@ impl Remote {
         look: KeyLook,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let legends = !self.compact;
         self.remote_key(
             room,
             button,
             aria,
             look,
-            legends,
+            true,
             |ink| glyph(icon, size, ink).into_any_element(),
             cx,
         )
@@ -520,28 +512,26 @@ impl Remote {
         label: &'static str,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let legends = !self.compact;
         self.remote_key(
             room,
             button,
             aria,
             KeyLook::default(),
-            legends,
+            true,
             |ink| icon_label(icon, 17.0, label, ink).into_any_element(),
             cx,
         )
     }
 
     fn transport(&self, room: &Room, height: f32, cx: &Context<Self>) -> Div {
+        let (play_label, play_icon) = self.transport_face();
         let keys = [
             ("PreviousTrack", "Previous track", Glyph::Prev),
             ("Rewind", "Rewind", Glyph::Rewind),
-            ("PlayPause", "Play or pause", Glyph::PlayPause),
+            ("PlayPause", play_label, play_icon),
             ("FastForward", "Fast forward", Glyph::FastForward),
             ("NextTrack", "Next track", Glyph::Next),
         ];
-        // The pill keeps a fixed share of the row (136 of 380 full, 92 of 352 in Mini).
-        let pill = if self.compact { 0.26 } else { 0.36 };
         div()
             .flex()
             .flex_none()
@@ -557,7 +547,7 @@ impl Remote {
                 };
                 let size = if primary { 24.0 } else { 18.0 };
                 self.icon_key(room, button, aria, icon, size, look, cx)
-                    .when(primary, |key| key.flex_none().w(relative(pill)))
+                    .when(primary, |key| key.flex_none().w(relative(0.36)))
             }))
     }
 
@@ -584,7 +574,7 @@ impl Remote {
                 primary: muted,
                 ..look.clone()
             },
-            !self.compact,
+            true,
             |ink| {
                 let label = if muted { "Muted" } else { "Mute" };
                 icon_label(Glyph::Mute, 17.0, label, ink).into_any_element()
@@ -597,7 +587,7 @@ impl Remote {
                 button,
                 aria,
                 look.clone(),
-                !self.compact,
+                true,
                 |ink| glyph_stroke(icon, 20.0, 2.2, ink).into_any_element(),
                 cx,
             )
@@ -615,7 +605,7 @@ impl Remote {
                     .aria_label(format!("Volume {level}"))
                     .flex()
                     .flex_none()
-                    .min_w(px(if self.compact { 40.0 } else { 52.0 }))
+                    .min_w(px(52.0))
                     .h(px(height))
                     .items_center()
                     .justify_center()
@@ -629,18 +619,14 @@ impl Remote {
                     .child(level)
             }))
             .child(step("VolumeUp", "Volume up", Glyph::Plus))
-            // 104 of 380 in the full panel, of 352 in Mini.
-            .child(
-                mute.flex_none()
-                    .w(relative(if self.compact { 0.3 } else { 0.274 })),
-            )
+            .child(mute.flex_none().w(relative(0.274)))
     }
 
-    fn pad(&self, room: &Room, cx: &Context<Self>) -> Div {
+    fn pad(&self, room: &Room, scale: f32, cx: &Context<Self>) -> Div {
         let mut pad = div()
             .relative()
             .flex_none()
-            .size(px(204.0))
+            .size(px(204.0 * scale))
             .mt(px(6.0))
             .mb(px(10.0))
             .rounded_full()
@@ -687,9 +673,9 @@ impl Remote {
             let control = div()
                 .id(button)
                 .absolute()
-                .left(px(x))
-                .top(px(y))
-                .size(px(size))
+                .left(px(x * scale))
+                .top(px(y * scale))
+                .size(px(size * scale))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -786,8 +772,8 @@ impl Remote {
         )
     }
 
-    fn bank(&self, room: &Room, cx: &Context<Self>) -> Div {
-        let quick = self.quick_row(room, cx);
+    fn bank(&self, room: &Room, quick: Option<Div>, compact: bool, cx: &Context<Self>) -> Div {
+        let height = if compact { 36.0 } else { 44.0 };
         let nav = div()
             .flex()
             .flex_none()
@@ -801,15 +787,15 @@ impl Remote {
             .flex_col()
             .flex_none()
             .items_center()
-            .gap(px(if self.showing_media() { 8.0 } else { 12.0 }))
+            .gap(px(if compact { 6.0 } else { 12.0 }))
             .w_full()
             .max_w(px(380.0))
             .mx_auto()
             .when(self.starting(room), |bank| bank.opacity(0.45))
-            .child(self.pad(room, cx))
+            .child(self.pad(room, if compact { 0.68 } else { 1.0 }, cx))
             .child(nav)
-            .child(self.transport(room, 44.0, cx))
-            .child(self.volume_row(room, 44.0, cx))
+            .child(self.transport(room, height, cx))
+            .child(self.volume_row(room, height, cx))
             .when_some(quick, |bank, quick| {
                 bank.child(div().flex_none().w_full().h(px(1.0)).bg(self.theme.line))
                     .child(quick)
@@ -998,25 +984,12 @@ impl Remote {
         off: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let (size, big, off_h) = if self.compact {
-            (40.0, 15.0, 32.0)
-        } else {
-            (44.0, 18.0, 36.0)
-        };
-        let failure = self
-            .failure
-            .as_ref()
-            .filter(|_| self.compact)
-            .map(|(line, _)| line.clone());
+        let (size, big, off_h) = (44.0, 18.0, 36.0);
         let small = div()
             .text_size(px(12.0))
             .truncate()
-            .text_color(if failure.is_some() {
-                self.theme.warn
-            } else {
-                self.theme.dim
-            })
-            .child(failure.unwrap_or_else(|| room.name.clone()));
+            .text_color(self.theme.dim)
+            .child(room.name.clone());
         let picker = div()
             .id("activity-picker")
             .flex()
@@ -1104,7 +1077,7 @@ impl Remote {
     /// a running room it is a button that opens Search, which lists the rooms first: the way to
     /// another room when the window is too narrow for the room list.
     fn room_head(&self, room: &Room, state: &str, cx: &Context<Self>) -> Div {
-        let size = if self.compact { 40.0 } else { 44.0 };
+        let size = 44.0;
         let picker = div()
             .id("room-picker")
             .flex()
@@ -1125,7 +1098,7 @@ impl Remote {
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(if self.compact { 15.0 } else { 18.0 }))
+                            .text_size(px(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_height(relative(1.25))
                             .truncate()
@@ -1154,11 +1127,7 @@ impl Remote {
 
     /// A room that is off: its activities as tiles that start them.
     fn start_tiles(&self, room: &Room, narrow: bool, cx: &Context<Self>) -> Div {
-        let (height, size, gap) = if self.compact {
-            (48.0, 28.0, 8.0)
-        } else {
-            (76.0, 44.0, 12.0)
-        };
+        let (height, size, gap) = (76.0, 44.0, 12.0);
         let edge = vec![BoxShadow {
             color: self.theme.edge.into(),
             offset: point(px(0.0), px(2.0)),
@@ -1184,7 +1153,7 @@ impl Remote {
                     .h(px(height))
                     .items_center()
                     .gap(px(14.0))
-                    .px(px(if self.compact { 10.0 } else { 14.0 }))
+                    .px(px(14.0))
                     .border_1()
                     .border_color(self.theme.line)
                     .rounded(px(12.0))
@@ -1288,7 +1257,7 @@ impl Remote {
 
     pub(super) fn article(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let width = f32::from(window.viewport_size().width);
-        let panel_width = if width >= SIDEBAR_FROM && !self.compact {
+        let panel_width = if width >= SIDEBAR_FROM {
             width - SIDEBAR
         } else {
             width
@@ -1303,9 +1272,7 @@ impl Remote {
             .overflow_y_scroll()
             .bg(self.theme.surface)
             .map(|article| {
-                if self.compact {
-                    article.gap(px(10.0)).px(px(14.0)).py(px(12.0))
-                } else if narrow {
+                if narrow {
                     article.px(px(16.0)).py(px(16.0))
                 } else {
                     article.px(px(28.0)).py(px(20.0))
@@ -1318,8 +1285,8 @@ impl Remote {
             View::Remote { activity, starting } => {
                 let name = activity.map_or("On", |activity| &activity.name);
                 let tile = match activity {
-                    Some(activity) => self.brand(activity, if self.compact { 40.0 } else { 44.0 }),
-                    None => self.default_tile(if self.compact { 40.0 } else { 44.0 }),
+                    Some(activity) => self.brand(activity, 44.0),
+                    None => self.default_tile(44.0),
                 };
                 let title = match starting {
                     Some(_) => format!("Starting {name}"),
@@ -1332,47 +1299,27 @@ impl Remote {
                     .w_full()
                     .child(self.title_row(room, tile, title, true, cx))
                     .when(starting.is_some(), |head| head.child(self.progress(name)));
-                if self.compact {
-                    // Mini centres its controls in a taller (tiled) window, at a readable width.
-                    return article.items_center().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .w_full()
-                            .max_w(px(520.0))
-                            .my_auto()
-                            .child(head)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .when(starting.is_some(), |keys| keys.opacity(0.45))
-                                    .child(self.transport(room, 42.0, cx))
-                                    .child(self.volume_row(room, 42.0, cx)),
-                            ),
-                    );
-                }
-                let article = article.child(head);
+                // Reserve the same space for media even before playback starts,
+                // so a track change never moves the buttons under the pointer.
+                let quick = self.quick_row(room, cx);
+                let compact = window.viewport_size().height < px(if quick.is_some() { 740.0 } else { 665.0 });
+                let article = article.when(compact, |a| a.py(px(10.0))).child(head);
                 if self.more_open && starting.is_none() {
                     article.child(self.more(room, name, panel_width, cx))
                 } else {
                     article
-                        .when(starting.is_none(), |article| article.child(div().h(px(18.0))))
+                        .child(div().flex_none().h(px(if compact { 10.0 } else { 18.0 })))
+                        .child(self.bank(room, quick, compact, cx))
                         .children(self.now_playing_card(cx))
-                        .child(self.bank(room, cx))
                 }
             }
             View::Off => article
                 .child(self.room_head(room, "Off", cx))
-                .child(self.section("START AN ACTIVITY").mt(px(if self.compact { 8.0 } else { 22.0 })).mb(px(8.0)))
-                .child(self.start_tiles(room, narrow || self.compact, cx))
-                .when(!self.compact, |article| {
-                    article.child(self.note(
-                        "Starting an activity powers on its equipment. Hold Alt and press its number, or click a tile.",
-                    ).mt(px(16.0)))
-                }),
+                .child(self.section("START AN ACTIVITY").mt(px(22.0)).mb(px(8.0)))
+                .child(self.start_tiles(room, narrow, cx))
+                .child(self.note(
+                    "Hold Alt and press an activity’s number to start it.",
+                ).mt(px(16.0))),
             View::Empty => article
                 .child(self.room_head(room, "No activities configured", cx))
                 .child(

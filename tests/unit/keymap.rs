@@ -44,7 +44,6 @@ fn documented_bindings() {
         ("/", Search),
         ("ctrl-k", Search),
         ("ctrl-i", Integrations),
-        ("t", Compact),
         ("ctrl-,", Controller),
         ("?", Help),
         ("ctrl-q", Quit),

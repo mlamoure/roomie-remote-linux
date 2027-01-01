@@ -2,6 +2,7 @@
 """Pipe fixture for shots.sh with MOCK_APPLE_TV=1 and ROOMIE_ATV_HELPER set to this path."""
 import base64
 import io
+import os
 import json
 import sys
 from PIL import Image
@@ -21,7 +22,10 @@ def playing(position):
          artwork=base64.b64encode(art.getvalue()).decode(), can_seek=True)
 
 
-emit("available")
+if os.getenv("MOCK_PAIRED"):
+    playing(1230)
+else:
+    emit("available")
 for line in sys.stdin:
     command = json.loads(line)
     action = command["cmd"]

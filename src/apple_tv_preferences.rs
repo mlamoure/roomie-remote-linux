@@ -55,5 +55,5 @@ impl Preferences {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/apple_tv_preferences.rs"]
+#[path = "../tests/unit/apple_tv_preferences.rs"]
 mod tests;

@@ -216,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
                         buttons[key] = {"deviceuuid": "player", "command": key.upper()}
                 if os.getenv("MOCK_APPLE_TV") and activity == "0":
                     buttons["PlayPause"] = {"deviceuuid": "player"}
+                    if os.getenv("MOCK_EXTRAS"):
+                        buttons.update({name: {} for name in TV if name not in buttons})
                 data = {"buttons": buttons}
             elif url.path == "/api/v1/devices":
                 data = [{"uuid": "player", "brand": "Apple", "model": "Apple TV AirPlay"}]

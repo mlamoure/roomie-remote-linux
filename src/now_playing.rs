@@ -57,6 +57,7 @@ pub struct Snapshot {
     pub season: Option<u32>,
     pub episode: Option<u32>,
     pub playing: bool,
+    pub live: bool,
     pub position: Option<u64>,
     pub duration: Option<u64>,
     pub can_seek: bool,
@@ -236,6 +237,7 @@ impl State {
             next.season = event.season;
             next.episode = event.episode;
             next.playing = event.playing.unwrap_or_default();
+            next.live = event.live.unwrap_or_default();
             next.position = event.position;
             next.duration = event.duration.filter(|&seconds| seconds > 0);
             next.can_seek = event.can_seek.unwrap_or_default();
@@ -287,6 +289,7 @@ struct Event {
     season: Option<u32>,
     episode: Option<u32>,
     playing: Option<bool>,
+    live: Option<bool>,
     position: Option<u64>,
     duration: Option<u64>,
     can_seek: Option<bool>,

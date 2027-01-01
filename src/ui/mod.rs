@@ -9,7 +9,7 @@ use std::{
 
 use gpui::*;
 use gpui_component::input::{Enter, Escape, InputEvent, InputState, MoveDown, MoveUp};
-use roomie_linux::{Controls, Room, RoomVolume, Volume};
+use roomie_linux::{Controls, Room, Volume};
 
 use crate::backend::{Command, Commands, Found, Update, config_path, connect};
 use crate::icons::Icons;
@@ -45,7 +45,6 @@ enum Intent {
     Discover,
     SelectController(usize),
     ConnectController,
-    Compact,
     Search,
     Help,
     Integrations,
@@ -75,12 +74,12 @@ pub struct Remote {
     tx: Commands,
     rooms: Vec<Room>,
     room_id: Option<String>,
+    open_integrations: bool,
     capabilities: HashMap<String, Controls>,
     /// Each room's volume, by room id, where the controller reports it.
     volumes: HashMap<String, Volume>,
     online: bool,
     connected_once: bool,
-    compact: bool,
     overlay: Option<Overlay>,
     focus: FocusHandle,
     search: Entity<InputState>,
@@ -113,10 +112,6 @@ pub struct Remote {
     active: bool,
     /// Pointer presses are ignored until then (see CLICK_THROUGH).
     pointer_guard: Option<Instant>,
-    /// The Full size to return to after Mini.
-    restore_size: Option<Size<Pixels>>,
-    /// The window was maximised or fullscreen at the last render.
-    maximized: bool,
     tiling: bool,
     /// The window has grown once by the client-side decoration frame (see `fit_frame`).
     framed: bool,
@@ -195,7 +190,9 @@ impl Remote {
                                     this.capabilities.clear();
                                     this.volumes.clear();
                                     this.rooms.clear();
-                                    this.room_id = None;
+                                    if this.controller.is_some() {
+                                        this.room_id = None;
+                                    }
                                     this.online = false;
                                 }
                                 this.rooms.clear();
@@ -215,7 +212,11 @@ impl Remote {
 
                             Update::Rooms(rooms) => {
                                 if !rooms.iter().any(|r| Some(&r.id) == this.room_id.as_ref()) {
-                                    this.room_id = rooms.first().map(|room| room.id.clone());
+                                    this.room_id = rooms
+                                        .iter()
+                                        .find(|room| room.current.is_some())
+                                        .or(rooms.first())
+                                        .map(|room| room.id.clone());
                                 }
                                 if !this.online {
                                     this.feedback.clear();
@@ -236,17 +237,22 @@ impl Remote {
                                 this.retry_at = None;
                                 this.connected_once = true;
                                 this.resolve_pending();
+                                if this.open_integrations && this.overlay.is_none() {
+                                    this.open_integrations = false;
+                                    this.perform(Intent::Integrations, window, cx);
+                                }
                             }
                             Update::Capabilities(activity, buttons) => {
                                 this.capabilities.insert(activity, buttons);
                             }
                             Update::Volumes(volumes) => {
-                                this.volumes = this.by_room(volumes);
+                                this.volumes = crate::backend::by_room(&this.rooms, volumes);
                             }
                             Update::VolumeChanged(volumes) => {
                                 // An event may carry only what changed: what it leaves out
                                 // stays as it was (the next poll corrects it if need be).
-                                for (room, change) in this.by_room(volumes) {
+                                for (room, change) in crate::backend::by_room(&this.rooms, volumes)
+                                {
                                     let volume = this.volumes.entry(room).or_default();
                                     if change.level.is_some() || change.text.is_some() {
                                         volume.level = change.level;
@@ -415,12 +421,12 @@ impl Remote {
         Self {
             tx,
             rooms: Vec::new(),
-            room_id: None,
+            room_id: crate::bridge::selected_room(),
+            open_integrations: false,
             capabilities: HashMap::new(),
             volumes: HashMap::new(),
             online: false,
             connected_once: false,
-            compact: false,
             overlay: None,
             focus,
             search,
@@ -451,8 +457,6 @@ impl Remote {
             key_repeat: None,
             active: window.is_window_active(),
             pointer_guard: None,
-            restore_size: None,
-            maximized: false,
             tiling: window::tiling_compositor(),
             framed: false,
             pressed: None,
@@ -483,33 +487,6 @@ impl Remote {
                 .as_ref()
                 .and_then(|id| self.capabilities.get(id))
                 .is_none_or(|set| set.buttons.contains(button))
-    }
-
-    /// Volumes by the id of the room they belong to. The controller names the room by its id,
-    /// or by its name when it sends no id. Left out: a room this app does not list, and a room
-    /// named twice (two answers for one room say nothing certain about either).
-    fn by_room(&self, volumes: Vec<RoomVolume>) -> HashMap<String, Volume> {
-        let mut rooms = HashMap::new();
-        let mut twice = Vec::new();
-        for entry in volumes {
-            let room = match (&entry.room_id, &entry.room_name) {
-                (Some(id), _) => self.rooms.iter().find(|room| &room.id == id),
-                (None, Some(name)) => self
-                    .rooms
-                    .iter()
-                    .find(|room| room.name.eq_ignore_ascii_case(name)),
-                (None, None) => None,
-            };
-            if let Some(room) = room
-                && rooms.insert(room.id.clone(), entry.volume).is_some()
-            {
-                twice.push(room.id.clone());
-            }
-        }
-        for room in twice {
-            rooms.remove(&room);
-        }
-        rooms
     }
 
     fn notice(&mut self, message: String) {
@@ -545,6 +522,40 @@ impl Remote {
             }
             self.send(Command::Press(room, button));
         }
+    }
+
+    /// Dispatches a request from another launch of the full application.
+    pub fn external(&mut self, request: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if request == "quit" {
+            cx.quit();
+            return;
+        }
+        window.activate_window();
+        if request == "settings" {
+            if self.overlay == Some(Overlay::Controller) || self.controller.is_none() {
+                self.open_integrations = true;
+                return;
+            }
+            if self.overlay != Some(Overlay::Integrations) {
+                self.perform(Intent::Close, window, cx);
+                self.perform(Intent::Integrations, window, cx);
+            }
+        } else if let Some(id) = request.strip_prefix("room ").filter(|id| !id.is_empty()) {
+            if self.rooms.is_empty() {
+                self.room_id = Some(id.to_owned());
+            } else if self.rooms.iter().any(|room| room.id == id) {
+                self.perform(Intent::Room(id.to_owned()), window, cx);
+            }
+        }
+    }
+
+    fn select_room(&mut self, id: String) {
+        if self.room_id.as_ref() != Some(&id) {
+            self.more_open = false;
+            self.end_holds();
+        }
+        let _ = crate::bridge::select_room(&id);
+        self.room_id = Some(id);
     }
 
     /// Ignore pointer presses for a moment: a dialog just closed under the pointer.
@@ -584,11 +595,7 @@ impl Remote {
         let again = matches!(intent, Intent::StartAgain(..));
         match intent {
             Intent::Room(id) => {
-                if self.room_id.as_ref() != Some(&id) {
-                    self.more_open = false;
-                    self.end_holds();
-                }
-                self.room_id = Some(id);
+                self.select_room(id);
                 self.overlay = None;
             }
             Intent::Start(..) | Intent::StartAgain(..) if !self.online => {}
@@ -597,7 +604,7 @@ impl Remote {
                     self.overlay = None;
                     self.notice(refused);
                 } else {
-                    self.room_id = Some(room.clone());
+                    self.select_room(room.clone());
                     self.overlay = None;
                     self.send(Command::Start(activity.clone()));
                     self.start_pending(&room, &activity, cx);
@@ -642,7 +649,6 @@ impl Remote {
             }
             Intent::ConnectController => {}
             Intent::Refresh => self.send(Command::Refresh),
-            Intent::Compact => self.toggle_compact(window),
             Intent::CloseWindow => window.remove_window(),
             Intent::Quit => cx.quit(),
             Intent::More(open) => self.more_open = open,
@@ -668,7 +674,7 @@ impl Remote {
                 self.overlay = Some(Overlay::Help);
             }
             Intent::Integrations => {
-                if !self.compact && self.overlay.is_none() {
+                if self.overlay.is_none() {
                     self.end_holds();
                     self.overlay = Some(Overlay::Integrations);
                 }
@@ -778,8 +784,7 @@ impl Render for Remote {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.csd = matches!(window.window_decorations(), Decorations::Client { .. });
         self.fit_frame(window);
-        self.follow_maximize(window);
-        let wide = !self.compact && window.viewport_size().width >= px(681.0);
+        let wide = window.viewport_size().width >= px(681.0);
         div()
             .relative()
             .size_full()
@@ -834,11 +839,6 @@ impl Render for Remote {
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        // A tiling compositor keeps Mini at the tile's size: centre the controls
-                        // on the panel colour, so the tile reads as one surface.
-                        .when(self.compact && self.tiling, |body| {
-                            body.items_center().bg(self.theme.surface)
-                        })
                         .when(wide, |body| body.child(self.sidebar(cx)))
                         .map(|body| {
                             if self.offline_since.is_some() {
@@ -848,7 +848,7 @@ impl Render for Remote {
                             }
                         }),
                 )
-                .when(!self.compact, |root| root.child(self.footer(wide, cx)))
+                .child(self.footer(wide, cx))
             })
             .children(self.overlay.map(|overlay| self.overlay(overlay, cx)))
     }

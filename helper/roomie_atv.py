@@ -103,6 +103,7 @@ def snapshot(atv, playing):
         "artist": clean_text(playing.artist),
         "season": seconds(playing.season_number),
         "episode": seconds(playing.episode_number),
+        "live": getattr(playing, "is_live", False) is True,
         "playing": playing.device_state == DeviceState.Playing,
         "position": position,
         "duration": duration,
@@ -188,6 +189,7 @@ class Helper:
         await self.reconnect(*saved)
 
     async def start_pairing(self):
+        failure = PAIRING_ERROR
         loop = asyncio.get_running_loop()
         self.output("pairing", "Requesting a PIN from Apple TV…")
         try:
@@ -209,11 +211,12 @@ class Helper:
                     finally:
                         self.pending_pin = None
                     self.output("pairing", "Verifying the PIN…")
+                    failure = "Could not verify the PIN. Request a new PIN and try again."
                     pairing.pin(int(pin))
                     await asyncio.wait_for(pairing.finish(), timeout=NETWORK_TIMEOUT)
                     credentials = pairing.service.credentials
                     if not pairing.has_paired or not credentials:
-                        raise DeviceError(PAIRING_ERROR)
+                        raise DeviceError(failure)
                 finally:
                     if pairing is not None:
                         with suppress(Exception):
@@ -222,7 +225,7 @@ class Helper:
             self.output("error", str(error))
             return
         except Exception:
-            self.output("error", PAIRING_ERROR)
+            self.output("error", failure)
             return
 
         try:

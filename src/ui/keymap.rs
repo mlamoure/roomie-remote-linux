@@ -19,7 +19,6 @@ pub(super) enum Act {
     Start,
     Search,
     Integrations,
-    Compact,
     Controller,
     Help,
     Quit,
@@ -170,7 +169,6 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
         &["/", "~or", "Ctrl K"],
         &[("/", Search), ("ctrl-k", Search)],
     ),
-    row(APP, "Mini or full remote", &["T"], &[("t", Compact)]),
     row(
         APP,
         "Integrations (full remote)",
@@ -507,7 +505,6 @@ impl Remote {
             }
             Search => Intent::Search,
             Integrations => Intent::Integrations,
-            Compact => Intent::Compact,
             Controller => Intent::Controller,
             Help => Intent::Help,
             Quit => Intent::Quit,
@@ -617,8 +614,6 @@ impl Remote {
             Intent::Discover => "Scan for controllers  ·  Ctrl R".into(),
             Intent::SelectController(_) => "Choose controller  ·  Up or Down".into(),
             Intent::ConnectController => "Connect  ·  Enter".into(),
-            Intent::Compact if self.compact => with("Show full remote", Compact),
-            Intent::Compact => with("Show mini remote", Compact),
             Intent::Search => with("Search rooms and activities", Search),
             Intent::Help => with("Keyboard shortcuts", Help),
             Intent::Integrations => with("Integrations", Integrations),

@@ -19,7 +19,7 @@ The [Roomie API](https://roomieremote.com/support) uses plain HTTP. Keep it on a
 Open the downloaded file in your software center, or run these commands in the download folder with Flatpak installed.
 
 ```sh
-flatpak install --user "./roomie-linux-0.5.0-$(uname -m).flatpak"
+flatpak install --user "./roomie-linux-0.6.0-$(uname -m).flatpak"
 flatpak run io.github.mlamoure.RoomieLinux
 ```
 
@@ -88,7 +88,6 @@ Press **?** in the app to see this table. Hover over a button for 0.7 seconds to
 | Switch room | Ctrl+1 to Ctrl+9 |
 | Start an activity | Alt+1 to Alt+9 |
 | Search rooms, activities and buttons | / or Ctrl+K |
-| Mini or full remote | T |
 | Integrations in the full remote | Ctrl+I |
 | Choose controller | Ctrl+, |
 | Keyboard shortcuts | ? |
@@ -104,23 +103,50 @@ Turning a room off has no key, on purpose: use the **Off** button. Shortcuts app
 
 Press **/** or **Ctrl+K**, or click the search field, the activity title, or the name of a room that is off. Rooms are listed first, so when a room matches, **Enter** on the top result only switches rooms. When no room matches, the top result can be an activity, and **Enter** starts it. Activities show **Start**, or **Show** when already on (it switches to that room without restarting it). Once you type, the buttons of the selected room's running activity are listed too, and **Enter** presses one. **Up** and **Down** choose, **Esc** closes.
 
-## Mini remote
+## Quick Controls
 
-![Mini remote with playback and volume controls](screenshots/compact.png)
+Quick Controls are included in the Flatpak. Set up the controller in the full remote first.
 
-Press **T** or click **Mini** for a small 380 × 208 remote with the activity, playback and volume keys; **Full** returns. A failure shows in red in place of the room name, above the activity name.
+### Omarchy bar
 
-On desktops that stack windows (GNOME, KDE Plasma, X11 window managers) the window shrinks to Mini itself and **Full** restores its previous size; a maximized or fullscreen window keeps its size, and if you return to **Full** while it is maximized, unmaximizing it brings back the full-size window. Tiling compositors (Hyprland, Sway, niri, i3, river) decide window sizes themselves, so there the app keeps the tile and centers the Mini controls in it.
+From a Roomie Linux source checkout, install the bar widget in your Omarchy configuration.
 
-### Floating Mini on Omarchy and Hyprland
-
-To float Mini automatically with Hyprland 0.57 and its Lua configuration, copy [roomie-mini.lua](packaging/hyprland/roomie-mini.lua) to `~/.config/hypr/roomie-mini.lua`. Add this line once to `~/.config/hypr/hyprland.lua` and reload Hyprland.
-
-```lua
-dofile(os.getenv("HOME") .. "/.config/hypr/roomie-mini.lua")
+```sh
+mkdir -p ~/.config/omarchy/plugins/roomie.remote
+cp omarchy/manifest.json omarchy/BarWidget.qml ~/.config/omarchy/plugins/roomie.remote/
 ```
 
-The rule keys off the window title "Roomie — Mini" and centers a 380 × 208 floating remote. **Full** returns a tiled window to the tiling layout; Hyprland determines its slot. A previously floating window returns to its original position and size. Leave fullscreen before switching.
+Add `roomie.remote` to the bar layout in Omarchy's bar settings. Click the Roomie icon to open Quick Controls. Right-click for the app menu. Middle-click to play or pause. Use the room picker to switch rooms and pin the rooms you use most. The panel shows activities, playback keys and volume for the selected room. Paired Apple TVs can also show Now Playing and allow seeking. Use **Open remote** to bring up the full remote for the selected room.
+
+Right-click the Roomie icon and choose **Settings**. Under **Appearance**, choose Remote, TV, Play or the monochrome Roomie logo. **Automatic** follows the bar’s icon size. Small, Medium and Large change the artwork while keeping the same click area. When the selected room has an activity running, the icon can use the theme accent, show a status dot or stay unchanged.
+
+The bar previews changes as you choose. **Done** saves them in the Omarchy widget settings. Close the panel to cancel appearance changes. **Reset appearance** restores Remote, Automatic and Accent color without changing desktop preferences.
+
+### Other desktops
+
+Launch the tray from a terminal.
+
+```sh
+flatpak run io.github.mlamoure.RoomieLinux --tray
+```
+
+On desktops with a StatusNotifier tray, such as KDE Plasma, click the Roomie icon to open the full remote. Use its context menu to select and pin rooms, start activities, turn a room off, control playback and set preferences. GNOME may need a tray extension to show the icon.
+
+### Desktop settings
+
+Open **Settings** from the Roomie bar or **Desktop settings** from the tray.
+
+- **Scroll to adjust volume** lets you scroll over the icon to change the selected room's volume.
+- **System media controls** lets the desktop's media keys and media widget control the selected room through MPRIS. When a paired Apple TV supplies Now Playing, the desktop can also show playback details and seek when supported. This option is off by default.
+- **Keep quick controls active** lets the tray continue controlling the room after you close the full remote. Use **Quit Roomie** in the Omarchy bar or **Quit Roomie Remote** in the tray to close both.
+- On Omarchy, **Start Quick Controls when the bar loads** is on by default. Turn it off to start Quick Controls only when you click the bar icon. Changes take effect the next time the bar loads. The full remote opens only on request.
+- On other desktops, **Start at login** requests autostart through the desktop's Background portal. It requires portal support and approval.
+
+## What's new in 0.6.0
+
+- Quick Controls replace the Mini window. Use the Omarchy bar widget or the standard Linux tray menu for room, activity, playback and volume controls.
+- Desktop media controls are optional. They follow the selected room and show Apple TV Now Playing when available.
+- Quick Controls can stay available after the full window closes, and supported desktops can start the tray at login.
 
 ## What's new in 0.5.0
 

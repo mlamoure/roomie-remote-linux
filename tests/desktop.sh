@@ -8,7 +8,7 @@
 # search, a bare digit
 # not starting an activity, Alt+digit starting one (and not again, nor the running one), a held key
 # acting once, a double-click on a search result not clicking through, hold-to-repeat (keyboard
-# and pointer), tooltip timing, Mini, and the local-icon fallbacks.
+# and pointer), tooltip timing and the local-icon fallbacks.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${ROOMIE_BIN:-/app/roomie-linux}
@@ -177,22 +177,6 @@ sleep 0.5
 test "$(count "'button': 'VolumeUp'")" -eq "$after" || { echo "taps after release"; exit 1; }
 pointer move 835 675
 
-# Mini fills the tile it was given (Sway tiles) with the controls centred; hover Play/Pause.
-wtype t
-wait_for "Mini" pixel_is 380 359 152 188 223  # the accent Play/Pause pill
-sleep 0.3
-grim /evidence/mini.png
-pointer move 420 359
-sleep 0.2
-grim /evidence/mini-early.png
-sleep 0.75
-grim /evidence/mini-hint.png
-pointer move 835 675
-sleep 0.3
-grim /evidence/mini-away.png
-wtype t
-wait_for "Full" pixel_is 552 252 152 188 223
-
 # Alt+1 does not re-run the activity that is already on. Alt+2 starts the second activity, once:
 # the mock never reports it running, so a second Alt+2 (or any start) waits for the first.
 wtype -M alt -k 1 -m alt
@@ -206,31 +190,28 @@ test "$(count "'au'")" -eq 1 || { echo "a second start went out"; exit 1; }
 python3 - <<'PYTEST'
 from PIL import Image, ImageChops
 full = Image.open("/evidence/full.png").convert("RGB")
-mini = Image.open("/evidence/mini.png").convert("RGB")
 
 # The tooltip appears below and right of the pointer, over the gap under the key row.
-for mode, baseline, bounds in [("full", full, (490, 404, 590, 416)),
-                               ("mini", mini, (440, 381, 540, 389))]:
-    def difference(stage):
-        frame = Image.open(f"/evidence/{mode}-{stage}.png").convert("RGB")
-        delta = ImageChops.difference(frame.crop(bounds), baseline.crop(bounds))
-        return sum(max(pixel) > 30 for pixel in delta.getdata())
+bounds = (490, 404, 590, 416)
 
-    assert difference("early") < 50, f"{mode} tooltip appeared immediately"
-    assert difference("hint") > 300, f"{mode} tooltip missing after hover"
-    assert difference("away") < 50, f"{mode} tooltip stayed after leaving"
+def difference(stage):
+    frame = Image.open(f"/evidence/full-{stage}.png").convert("RGB")
+    delta = ImageChops.difference(frame.crop(bounds), full.crop(bounds))
+    return sum(max(pixel) > 30 for pixel in delta.getdata())
+
+assert difference("early") < 50, "tooltip appeared immediately"
+assert difference("hint") > 300, "tooltip missing after hover"
+assert difference("away") < 50, "tooltip stayed after leaving"
 
 def contains(image, bounds, color):
     return any(pixel == color for pixel in image.crop(bounds).getdata())
 
-# The mock names the Apple TV activity "Watch Plex": its embedded artwork shows in the title, the
-# sidebar and Mini. "Watch Netflix" falls back from the corrupt PNG; "Watch TV" uses the local PNG.
-for image, bounds in [(full, (292, 66, 336, 110)), (full, (14, 203, 46, 235)),
-                      (mini, (158, 286, 202, 330))]:
-    assert contains(image, bounds, (25, 31, 48)), "missing embedded Apple TV icon"
+# Watch Plex uses the embedded Apple TV icon. Watch Netflix falls back from the corrupt
+# PNG, and Watch TV uses the local PNG.
+for bounds in [(292, 66, 336, 110), (14, 203, 46, 235)]:
+    assert contains(full, bounds, (25, 31, 48)), "missing embedded Apple TV icon"
 assert contains(full, (14, 245, 46, 277), (172, 23, 48)), "missing corrupt PNG fallback"
 assert contains(full, (14, 287, 46, 319), (19, 234, 97)), "missing local PNG"
-assert full.size == mini.size and full.tobytes() != mini.tobytes()
 PYTEST
 
 # A second launch asks the running app to come forward and exits by itself: no second window.
@@ -276,7 +257,6 @@ if command -v Xvfb >/dev/null; then
     key:m key:m sh:'test "$(c VolumeMuteToggle)" -eq 3 || { echo "X11: separate M taps lost"; exit 1; }' \
     hold:plus:1.5 sh:'test "$(c VolumeUp)" -ge 4 || { echo "X11: held + did not repeat"; exit 1; }' \
     wait:0.8 sh:'n=$(c VolumeUp); sleep 0.6; test "$(c VolumeUp)" -eq "$n" || { echo "X11: taps after release"; exit 1; }' \
-    hold:t:1.5 shot:x11-mini sh:'xdotool search --name "Roomie.*Mini" >/dev/null || { echo "X11: held T did not end in Mini"; exit 1; }' \
     hold:BackSpace:1.2 wait:0.5 sh:'test "$(c "action.: .press")" -eq 1 -a "$(c "action.: .release")" -eq 1 || { echo "X11: held Backspace sent $(c "action.: .press") holds, $(c "action.: .release") releases"; exit 1; }' \
     key:BackSpace sh:'test "$(c "action.: .press")" -eq 1 || { echo "X11: a Backspace tap became a hold"; exit 1; }' \
     sh:'xdotool windowminimize "$(xdotool search --onlyvisible --name "^Roomie" | head -1)"; sleep 0.6; ! xdotool search --onlyvisible --name "^Roomie" >/dev/null || { echo "X11: the window did not minimize"; exit 1; }' \
@@ -290,9 +270,9 @@ fi
 
 # Exercise pairing against a synthetic helper, including a leading zero.
 # A PIN or Return escaping the dialog would press a button on the controller.
-bash "$here/shots.sh" MOCK_APPLE_TV=1 ROOMIE_ATV_HELPER="$here/mock_atv.py" \
-  click:755,150 wait:1 type:0123 key:Return wait:1 shot:playing \
-  click:675,216 wait:1 shot:seek click:87,134 wait:1 shot:switched
+bash "$here/shots.sh" SIZE=840x800 MOCK_APPLE_TV=1 ROOMIE_ATV_HELPER="$here/mock_atv.py" \
+  click:693,554 wait:1 type:0123 key:Return wait:1 shot:playing \
+  click:650,605 wait:1 shot:seek click:87,134 wait:1 shot:switched
 test ! -s /evidence/requests.txt
 python3 - <<'PYTEST'
 from PIL import Image
@@ -302,21 +282,21 @@ def frame(name):
 
 playing, seek, switched = map(frame, ("playing", "seek", "switched"))
 art = (21, 213, 141)
-assert playing.getpixel((330, 190)) == art, "missing artwork"
-assert playing.getpixel((625, 216)) != seek.getpixel((625, 216)), "seek did not advance"
-assert switched.getpixel((330, 190)) != art, "artwork survived a room switch"
+assert art in playing.getdata(), "missing artwork"
+assert playing.getpixel((600, 605)) != seek.getpixel((600, 605)), "seek did not advance"
+assert art not in switched.getdata(), "artwork survived a room switch"
 PYTEST
 echo "desktop.sh: Apple TV checks passed"
 
 # Dismiss temporarily, restore through the keyboard-opened dialog, then
 # dismiss persistently. The gear and global switch must not send remote keys.
-bash "$here/shots.sh" MOCK_APPLE_TV=1 ROOMIE_ATV_HELPER="$here/mock_atv.py" \
-  shot:offer click:787,183 shot:temporary \
+bash "$here/shots.sh" SIZE=840x800 MOCK_APPLE_TV=1 ROOMIE_ATV_HELPER="$here/mock_atv.py" \
+  shot:offer click:716,587 shot:temporary \
   sh:'test ! -e "$XDG_CONFIG_HOME/roomie-linux/apple-tv.json"' \
-  key:ctrl+i click:610,370 key:Escape wait:0.5 shot:restored \
-  click:710,182 shot:permanent \
+  key:ctrl+i click:610,430 key:Escape wait:0.5 shot:restored \
+  click:638,587 shot:permanent \
   sh:'grep -q "Test player" "$XDG_CONFIG_HOME/roomie-linux/apple-tv.json"' \
-  click:750,22 click:610,370 wait:0.5 click:620,305 key:Escape shot:disabled \
+  key:ctrl+i click:610,430 wait:0.5 click:620,350 key:Escape shot:disabled \
   sh:'grep -q "\"disabled\":true" "$XDG_CONFIG_HOME/roomie-linux/apple-tv.json"'
 test ! -s /evidence/requests.txt
 python3 - <<'PYTEST'
@@ -324,9 +304,22 @@ from PIL import Image
 
 def offered(name):
     image = Image.open(f"/evidence/{name}.png").convert("RGB")
-    return image.getpixel((715, 148)) == (152, 188, 223)
+    return image.getpixel((646, 547)) == (152, 188, 223)
 
 assert offered("offer") and offered("restored")
 assert not any(map(offered, ["temporary", "permanent", "disabled"]))
+PYTEST
+# A short tile with both channel controls and a paired player must fit the title,
+# the whole artwork and the seek bar above the footer.
+bash "$here/shots.sh" SIZE=813x626 MOCK_EXTRAS=1 MOCK_PAIRED=1 MOCK_APPLE_TV=1 \
+  ROOMIE_ATV_HELPER="$here/mock_atv.py" wait:1 shot:short sh:"python3 '$here/bridge_session.py'"
+test ! -s /evidence/requests.txt
+python3 - <<'PYTEST'
+from PIL import Image
+
+frame = Image.open("/evidence/short.png").convert("RGB")
+assert frame.getpixel((367, 540)) == (21, 213, 141)
+assert frame.getpixel((450, 537)) == (152, 188, 223)
+assert frame.getpixel((299, 84)) == (255, 255, 255)
 PYTEST
 echo "desktop.sh: all checks passed"
