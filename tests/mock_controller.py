@@ -214,9 +214,13 @@ class Handler(BaseHTTPRequestHandler):
                 if activity not in CAPS:
                     for key in ("Back", "Menu"):
                         buttons[key] = {"deviceuuid": "player", "command": key.upper()}
+                if os.getenv("MOCK_APPLE_TV") and activity == "0":
+                    buttons["PlayPause"] = {"deviceuuid": "player"}
                 data = {"buttons": buttons}
             elif url.path == "/api/v1/devices":
                 data = [{"uuid": "player", "brand": "Apple", "model": "Apple TV AirPlay"}]
+                if os.getenv("MOCK_APPLE_TV"):
+                    data[0].update(address="192.168.99.9", name="Test player", roomname="Studio")
             else:
                 data = ROOMS
             self.reply(data)

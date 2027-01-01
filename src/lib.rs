@@ -2,7 +2,7 @@ pub mod discovery;
 pub mod lexicon;
 pub mod volume;
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -151,7 +151,54 @@ impl Controls {
     }
 }
 
+/// The Apple TV an activity's playback keys control, as the controller describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppleTvTarget {
+    /// The controller's id for the device.
+    pub id: String,
+    pub address: Ipv4Addr,
+    /// For display: the device's name, with its room unless the name already says it.
+    pub name: String,
+}
+
+impl AppleTvTarget {
+    /// None unless the device is an Apple TV at a private IPv4 address: the address is connected
+    /// to, so a hostname or an address outside the home is never followed.
+    fn from_device(device: &Value) -> Option<Self> {
+        let text = |key: &str| device[key].as_str().map_or("", str::trim);
+        let address: Ipv4Addr = text("address").parse().ok()?;
+        if !is_apple_tv_device(device) || !address.is_private() {
+            return None;
+        }
+        let name = match text("name") {
+            "" => "Apple TV",
+            name => name,
+        };
+        let room = text("roomname");
+        Some(Self {
+            id: device["uuid"].as_str()?.to_owned(),
+            address,
+            name: if name.to_lowercase().contains(&room.to_lowercase()) {
+                name.to_owned()
+            } else {
+                format!("{name} ({room})")
+            },
+        })
+    }
+}
+
 impl CapabilitiesResponse {
+    /// The one device Play and PlayPause go to. None when neither goes to a device, or when they
+    /// go to different ones: what is playing is then not something the controller said.
+    fn playback_target(&self) -> Option<&str> {
+        let mut ids = ["Play", "PlayPause"]
+            .into_iter()
+            .filter_map(|key| self.buttons.get(key)?.as_ref()?.get("deviceuuid")?.as_str())
+            .filter(|id| !id.trim().is_empty());
+        let id = ids.next()?;
+        ids.all(|other| other == id).then_some(id)
+    }
+
     // Apple TV uses Menu for one level back. Never redirect to another device.
     fn back_target(&self) -> Option<&str> {
         let mapping = |key: &str| self.buttons.get(key)?.as_ref();
@@ -253,12 +300,32 @@ impl Client {
             .contains(id)
     }
 
-    pub fn capabilities(&self, activity_uuid: &str) -> Result<Controls> {
+    fn button_mappings(&self, activity_uuid: &str) -> Result<CapabilitiesResponse> {
         check_identifier(activity_uuid, "activity UUID")?;
         let mut url = self.endpoint("remote/capabilities");
         url.query_pairs_mut()
             .append_pair("activityuuid", activity_uuid);
-        let capabilities: CapabilitiesResponse = self.send(self.http.get(url))?;
+        self.send(self.http.get(url))
+    }
+
+    /// The Apple TV that plays in this activity, whichever room it is set up in. Ok(None) when
+    /// the playback keys go elsewhere or its address can't be used; Err when the controller
+    /// could not say. Only asks the controller: it never contacts the Apple TV.
+    pub fn apple_tv_target(&self, activity_uuid: &str) -> Result<Option<AppleTvTarget>> {
+        let mappings = self.button_mappings(activity_uuid)?;
+        let Some(id) = mappings.playback_target() else {
+            return Ok(None);
+        };
+        // Read every time, unlike `is_apple_tv`: a device's address can change.
+        let devices: Vec<Value> = self.send(self.http.get(self.endpoint("devices")))?;
+        Ok(devices
+            .iter()
+            .find(|device| device["uuid"] == id)
+            .and_then(AppleTvTarget::from_device))
+    }
+
+    pub fn capabilities(&self, activity_uuid: &str) -> Result<Controls> {
+        let capabilities = self.button_mappings(activity_uuid)?;
         let back_uses_menu = capabilities
             .back_target()
             .is_some_and(|id| self.is_apple_tv(id));
@@ -506,15 +573,17 @@ fn check_identifier(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_apple_tv_device(device: &Value) -> bool {
+    device["brand"] == "Apple"
+        && device["model"]
+            .as_str()
+            .is_some_and(|model| model == "Apple TV" || model.starts_with("Apple TV "))
+}
+
 fn apple_tv_ids(devices: &[Value]) -> HashSet<String> {
     devices
         .iter()
-        .filter(|d| {
-            d["brand"] == "Apple"
-                && d["model"]
-                    .as_str()
-                    .is_some_and(|model| model == "Apple TV" || model.starts_with("Apple TV "))
-        })
+        .filter(|device| is_apple_tv_device(device))
         .filter_map(|d| d["uuid"].as_str().map(str::to_owned))
         .collect()
 }

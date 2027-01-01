@@ -801,7 +801,7 @@ impl Remote {
             .flex_col()
             .flex_none()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(if self.showing_media() { 8.0 } else { 12.0 }))
             .w_full()
             .max_w(px(380.0))
             .mx_auto()
@@ -1360,6 +1360,7 @@ impl Remote {
                 } else {
                     article
                         .when(starting.is_none(), |article| article.child(div().h(px(18.0))))
+                        .children(self.now_playing_card(cx))
                         .child(self.bank(room, cx))
                 }
             }

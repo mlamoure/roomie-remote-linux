@@ -1,55 +1,59 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use roomie_linux::{Client, RoomState};
+use roomie_linux::{AppleTvTarget, Client, RoomState};
 use serde_json::{Value, json};
 
 fn mock(status: &str, response: Value) -> (Client, JoinHandle<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = Client::new(&listener.local_addr().unwrap().to_string()).unwrap();
     let status = status.to_owned();
-    let request = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut reader = BufReader::new(&mut stream);
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line).unwrap();
-        let mut length = 0;
-        loop {
-            let mut header = String::new();
-            reader.read_line(&mut header).unwrap();
-            assert!(!header.is_empty(), "Unexpected end of request headers");
-            let header = header.trim();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':')
-                && name.eq_ignore_ascii_case("Content-Length")
-            {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        let body = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&body).unwrap()
-        };
-        let response = response.to_string();
-        write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len()
-        )
-        .unwrap();
-        (request_line.trim().to_owned(), body)
-    });
+    let request = thread::spawn(move || answer(&listener, &status, &response));
     (client, request)
+}
+
+/// Answers the next request and returns its request line and body.
+fn answer(listener: &TcpListener, status: &str, response: &Value) -> (String, Value) {
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).unwrap();
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).unwrap();
+        assert!(!header.is_empty(), "Unexpected end of request headers");
+        let header = header.trim();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("Content-Length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    let response = response.to_string();
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+        response.len()
+    )
+    .unwrap();
+    (request_line.trim().to_owned(), body)
 }
 
 fn success(data: Value) -> Value {
@@ -459,4 +463,155 @@ fn a_timeout_says_the_command_may_have_been_sent() {
         }
     );
     server.join().unwrap();
+}
+
+/// A controller that answers one capabilities request and then one devices request.
+fn mock_mapping(buttons: Value, devices: Value) -> (Client, Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(&listener.local_addr().unwrap().to_string()).unwrap();
+    let (sender, requests) = mpsc::channel();
+    thread::spawn(move || {
+        for data in [json!({ "buttons": buttons }), devices] {
+            let (request, _) = answer(&listener, "200 OK", &success(data));
+            sender.send(request).unwrap();
+        }
+    });
+    (client, requests)
+}
+
+/// The target for these mappings, after checking that the controller was asked for both lists.
+fn target(buttons: Value, devices: Value) -> Option<AppleTvTarget> {
+    let (client, requests) = mock_mapping(buttons, devices);
+    let target = client.apple_tv_target("toggle+").unwrap();
+    for expected in [
+        "GET /api/v1/remote/capabilities?activityuuid=toggle%2B HTTP/1.1",
+        "GET /api/v1/devices HTTP/1.1",
+    ] {
+        let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(request, expected);
+    }
+    target
+}
+
+fn apple_tv(address: Value) -> Value {
+    json!({
+        "uuid": "player", "name": "Media Player", "brand": "Apple", "model": "Apple TV AirPlay",
+        "roomname": "Room Two", "address": address, "port": 7000
+    })
+}
+
+#[test]
+fn the_apple_tv_target_follows_the_playback_mapping_and_not_names() {
+    // The decoy is an Apple TV too, listed first and named like one; only the mapping counts.
+    let devices = json!([
+        {
+            "uuid": "decoy", "name": "Apple TV", "brand": "Apple", "model": "Apple TV",
+            "roomname": "Room One", "address": "192.168.1.10"
+        },
+        apple_tv(json!("192.168.1.20"))
+    ]);
+    let expected = AppleTvTarget {
+        id: "player".into(),
+        address: Ipv4Addr::new(192, 168, 1, 20),
+        name: "Media Player (Room Two)".into(),
+    };
+    for buttons in [
+        json!({ "Play": { "deviceuuid": "player" } }),
+        json!({ "Play": null, "PlayPause": { "deviceuuid": "player" } }),
+        json!({
+            "Play": { "deviceuuid": "player" },
+            "PlayPause": { "deviceuuid": "player" },
+            "VolumeUp": { "deviceuuid": "decoy" },
+            "Menu": { "deviceuuid": "decoy" }
+        }),
+    ] {
+        assert_eq!(target(buttons, devices.clone()), Some(expected.clone()));
+    }
+}
+
+#[test]
+fn the_apple_tv_name_mentions_its_room_once() {
+    for (name, room, expected) in [
+        (json!("Player"), json!("Den"), "Player (Den)"),
+        (json!("den Player"), json!("Den"), "den Player"),
+        (json!("Player"), json!(" "), "Player"),
+        (json!(""), json!("Den"), "Apple TV (Den)"),
+        (Value::Null, Value::Null, "Apple TV"),
+    ] {
+        let mut device = apple_tv(json!("10.0.0.20"));
+        device["name"] = name;
+        device["roomname"] = room;
+        let buttons = json!({ "Play": { "deviceuuid": "player" } });
+        assert_eq!(target(buttons, json!([device])).unwrap().name, expected);
+    }
+}
+
+#[test]
+fn there_is_no_apple_tv_target_without_one_playback_device() {
+    for buttons in [
+        json!({}),
+        json!({ "Play": null, "PlayPause": null }),
+        json!({ "VolumeUp": { "deviceuuid": "player" } }),
+        json!({ "Play": { "activityuuid": "watch" } }),
+        json!({ "Play": { "deviceuuid": "" } }),
+        json!({ "Play": { "deviceuuid": "player" }, "PlayPause": { "deviceuuid": "other" } }),
+    ] {
+        // One answer only: asking for the devices as well would fail.
+        let (client, request) = mock("200 OK", success(json!({ "buttons": buttons })));
+        assert_eq!(client.apple_tv_target("watch").unwrap(), None);
+        request.join().unwrap();
+    }
+}
+
+#[test]
+fn only_an_apple_tv_at_a_private_ipv4_address_is_a_target() {
+    let buttons = json!({ "Play": { "deviceuuid": "player" } });
+    for address in ["10.0.0.20", "172.16.0.20", "172.31.0.20", "192.168.1.20"] {
+        let target = target(buttons.clone(), json!([apple_tv(json!(address))])).unwrap();
+        assert_eq!(target.address.to_string(), address);
+    }
+    for address in [
+        json!("203.0.113.20"),
+        json!("172.32.0.20"),
+        json!("127.0.0.1"),
+        json!("169.254.1.20"),
+        json!("0.0.0.0"),
+        json!("fd00::20"),
+        json!("player.example"),
+        json!("192.168.1.20:7000"),
+        json!(""),
+        json!(20),
+        Value::Null,
+    ] {
+        let devices = json!([apple_tv(address.clone())]);
+        assert_eq!(target(buttons.clone(), devices), None, "{address}");
+    }
+
+    for (key, value) in [
+        ("brand", "Other"),
+        ("model", "HomePod"),
+        ("model", "Apple TVs"),
+        ("uuid", "other"),
+    ] {
+        let mut device = apple_tv(json!("192.168.1.20"));
+        device[key] = json!(value);
+        let devices = json!([null, {}, device]);
+        assert_eq!(target(buttons.clone(), devices), None, "{key}: {value}");
+    }
+}
+
+#[test]
+fn a_controller_that_cannot_name_the_target_is_an_error() {
+    let (client, request) = mock("409 Conflict", json!({}));
+    assert!(client.apple_tv_target("watch").is_err());
+    request.join().unwrap();
+
+    let buttons = json!({ "Play": { "deviceuuid": "player" } });
+    let (client, _requests) = mock_mapping(buttons, json!("not a list"));
+    assert!(client.apple_tv_target("watch").is_err());
+
+    // Refused before anything is sent.
+    let client = Client::new("127.0.0.1:1").unwrap();
+    let error = client.apple_tv_target(" ").unwrap_err();
+    assert_eq!(error.to_string(), "Missing activity UUID");
 }

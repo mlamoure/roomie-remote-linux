@@ -18,6 +18,7 @@ mod footer;
 mod glyphs;
 mod header;
 mod keymap;
+mod now_playing;
 mod offline;
 mod overlays;
 mod panel;
@@ -47,11 +48,13 @@ enum Intent {
     Compact,
     Search,
     Help,
+    Integrations,
     Close,
     CloseWindow,
     Quit,
     More(bool),
     Dismiss,
+    Player(now_playing::Action),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,6 +62,9 @@ enum Overlay {
     Controller,
     Search,
     Help,
+    Integrations,
+    AppleTvPin,
+    AppleTvForget,
 }
 
 /// After a dialog closes on a click, pointer presses are ignored this long, so the second click
@@ -81,6 +87,7 @@ pub struct Remote {
     cursor: usize,
     controller: Option<String>,
     controller_input: Entity<InputState>,
+    player: now_playing::NowPlaying,
     controllers: Vec<Found>,
     controller_cursor: Option<usize>,
     controller_scroll: ScrollHandle,
@@ -149,6 +156,7 @@ impl Remote {
         .detach();
         let controller_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("controller.local or an IP address"));
+        let player = now_playing::NowPlaying::new(window, cx);
         cx.subscribe_in(
             &controller_input,
             window,
@@ -323,6 +331,7 @@ impl Remote {
                             Update::Notice(message) if this.online => this.notice(message),
                             Update::Notice(_) => {}
                         }
+                        this.select_player(window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -385,12 +394,19 @@ impl Remote {
             }
         })
         .detach();
-        // A twice-a-second tick for the offline countdown and footer message timeouts.
+        // A twice-a-second tick for playback, the offline countdown and footer timeouts.
         let ticker = cx.background_executor().clone();
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             loop {
                 ticker.timer(Duration::from_millis(500)).await;
-                if view.update(cx, |this, cx| this.footer_tick(cx)).is_err() {
+                if view
+                    .update_in(cx, |this, window, cx| {
+                        this.select_player(window, cx);
+                        this.refresh_player(window, cx);
+                        this.footer_tick(cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -411,6 +427,7 @@ impl Remote {
             cursor: 0,
             controller: None,
             controller_input,
+            player,
             controllers: Vec::new(),
             controller_cursor: None,
             controller_scroll: ScrollHandle::new(),
@@ -650,14 +667,27 @@ impl Remote {
                 self.end_holds();
                 self.overlay = Some(Overlay::Help);
             }
+            Intent::Integrations => {
+                if !self.compact && self.overlay.is_none() {
+                    self.end_holds();
+                    self.overlay = Some(Overlay::Integrations);
+                }
+            }
             Intent::Dismiss => self.failure = None,
+            Intent::Player(action) => self.player_action(action, window, cx),
             Intent::Close => {
-                if self.overlay != Some(Overlay::Controller) || self.can_close_controller() {
+                if self.overlay == Some(Overlay::AppleTvPin) {
+                    self.player_action(now_playing::Action::Cancel, window, cx);
+                } else if self.overlay != Some(Overlay::Controller) || self.can_close_controller() {
                     self.overlay = None;
                 }
             }
         }
-        if !matches!(self.overlay, Some(Overlay::Search | Overlay::Controller)) {
+        self.select_player(window, cx);
+        if !matches!(
+            self.overlay,
+            Some(Overlay::Search | Overlay::Controller | Overlay::AppleTvPin)
+        ) {
             window.focus(&self.focus, cx);
         }
         cx.notify();
@@ -770,6 +800,9 @@ impl Render for Remote {
                 } else if this.overlay == Some(Overlay::Controller) {
                     cx.stop_propagation();
                     this.perform(Intent::ConnectController, window, cx);
+                } else if this.overlay == Some(Overlay::AppleTvPin) {
+                    cx.stop_propagation();
+                    this.perform(Intent::Player(now_playing::Action::SubmitPin), window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {

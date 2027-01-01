@@ -43,6 +43,7 @@ fn documented_bindings() {
         ("alt-#", Start),
         ("/", Search),
         ("ctrl-k", Search),
+        ("ctrl-i", Integrations),
         ("t", Compact),
         ("ctrl-,", Controller),
         ("?", Help),

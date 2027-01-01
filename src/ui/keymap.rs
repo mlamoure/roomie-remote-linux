@@ -18,6 +18,7 @@ pub(super) enum Act {
     /// Alt+digit: start activity N of the selected room.
     Start,
     Search,
+    Integrations,
     Compact,
     Controller,
     Help,
@@ -172,6 +173,12 @@ pub(super) const SHORTCUTS: &[Shortcut] = &[
     row(APP, "Mini or full remote", &["T"], &[("t", Compact)]),
     row(
         APP,
+        "Integrations (full remote)",
+        &["Ctrl I"],
+        &[("ctrl-i", Integrations)],
+    ),
+    row(
+        APP,
         "Choose controller",
         &["Ctrl ,"],
         &[("ctrl-,", Controller)],
@@ -321,6 +328,7 @@ fn cap(key: &str) -> &'static str {
         "/" => "/",
         "?" => "?",
         "ctrl-k" => "Ctrl K",
+        "ctrl-i" => "Ctrl I",
         "ctrl-," => "Ctrl ,",
         "ctrl-q" => "Ctrl Q",
         letter => letter
@@ -421,6 +429,7 @@ impl Remote {
                     return;
                 }
                 (Overlay::Search, "ctrl-k") => Intent::Close,
+                (Overlay::Integrations, "ctrl-i") => Intent::Close,
                 (Overlay::Search, "enter") => {
                     if !held {
                         self.search_select(window, cx);
@@ -432,6 +441,9 @@ impl Remote {
                     return;
                 }
                 (Overlay::Help, "?") => Intent::Close,
+                (Overlay::AppleTvPin, "enter") => {
+                    Intent::Player(super::now_playing::Action::SubmitPin)
+                }
                 (_, "escape") => Intent::Close,
                 _ => return,
             };
@@ -494,6 +506,7 @@ impl Remote {
                 Intent::Start(room.id.clone(), activity.id.clone())
             }
             Search => Intent::Search,
+            Integrations => Intent::Integrations,
             Compact => Intent::Compact,
             Controller => Intent::Controller,
             Help => Intent::Help,
@@ -608,12 +621,14 @@ impl Remote {
             Intent::Compact => with("Show mini remote", Compact),
             Intent::Search => with("Search rooms and activities", Search),
             Intent::Help => with("Keyboard shortcuts", Help),
+            Intent::Integrations => with("Integrations", Integrations),
             Intent::Close => "Close  ·  Esc".into(),
             Intent::CloseWindow => "Close window".into(),
             Intent::Quit => with("Quit", Quit),
             Intent::More(true) => "More buttons for this activity".into(),
             Intent::More(false) => "Back to the remote  ·  Esc".into(),
             Intent::Dismiss => "Dismiss this message".into(),
+            Intent::Player(action) => action.label().into(),
         }
     }
 }

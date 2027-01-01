@@ -1,0 +1,900 @@
+#[path = "apple_tv_preferences.rs"]
+mod preferences;
+use preferences::Preferences;
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+use gpui_component::input::{Input, InputEvent, InputState};
+
+use super::{Intent, Overlay, Remote};
+use crate::now_playing::{Phase, Player, Snapshot};
+
+#[derive(Clone, Copy)]
+pub(super) enum Action {
+    SettingsDone,
+    Toggle,
+    DismissSession,
+    DismissAlways,
+    Pair,
+    OpenPin,
+    SubmitPin,
+    Cancel,
+    OpenForget,
+    Forget,
+}
+
+impl Action {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::SettingsDone => "Close integrations",
+            Self::Toggle => "Toggle Apple TV Now Playing",
+            Self::DismissSession => "Hide until Roomie Linux closes",
+            Self::DismissAlways => "Hide the pairing prompt for this Apple TV",
+            Self::Pair => "Pair Apple TV",
+            Self::OpenPin => "Enter PIN",
+            Self::SubmitPin => "Connect",
+            Self::Cancel => "Cancel pairing",
+            Self::OpenForget => "Disconnect",
+            Self::Forget => "Forget pairing",
+        }
+    }
+}
+
+pub(super) struct NowPlaying {
+    prefs: Preferences,
+    prefs_path: Option<std::path::PathBuf>,
+    prefs_error: bool,
+    backend: Player,
+    target: Option<(String, String, String)>,
+    snapshot: Snapshot,
+    artwork: Option<Arc<Image>>,
+    pin: Entity<InputState>,
+    submitting_pin: bool,
+}
+
+impl NowPlaying {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Remote>) -> Self {
+        let pin = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("4-digit PIN")
+                .validate(|pin, _| {
+                    pin.len() <= 4 && pin.bytes().all(|digit| digit.is_ascii_digit())
+                })
+        });
+        cx.subscribe_in(&pin, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let path = crate::backend::config_path()
+            .ok()
+            .map(|p| p.with_file_name("apple-tv.json"));
+        let loaded = path.as_deref().map(Preferences::read).transpose();
+        // Never overwrite a file we could not read.
+        let prefs_error = loaded.is_err() || path.is_none();
+        Self {
+            prefs: loaded.ok().flatten().unwrap_or_default(),
+            prefs_path: path.filter(|_| !prefs_error),
+            prefs_error,
+            backend: Player::new(),
+            target: None,
+            snapshot: Snapshot::default(),
+            artwork: None,
+            pin,
+            submitting_pin: false,
+        }
+    }
+}
+
+fn valid_pin(pin: &str) -> bool {
+    pin.len() == 4 && pin.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+fn clock(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    if minutes >= 60 {
+        format!("{}:{:02}:{:02}", minutes / 60, minutes % 60, seconds % 60)
+    } else {
+        format!("{minutes}:{:02}", seconds % 60)
+    }
+}
+
+fn secondary_text(snapshot: &Snapshot) -> String {
+    let episode = match (snapshot.season, snapshot.episode) {
+        (Some(season), Some(episode)) => format!("S{season} E{episode}"),
+        (None, Some(episode)) => format!("Episode {episode}"),
+        (Some(season), None) => format!("Season {season}"),
+        (None, None) => String::new(),
+    };
+    let series = if snapshot.series == snapshot.title {
+        ""
+    } else {
+        &snapshot.series
+    };
+    let context = [series, episode.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if context.is_empty() {
+        snapshot.artist.clone()
+    } else {
+        context
+    }
+}
+
+fn same_text(a: &Snapshot, b: &Snapshot) -> bool {
+    a.device_key == b.device_key
+        && (
+            a.phase, &a.device, &a.message, &a.app, &a.title, &a.series, &a.artist,
+        ) == (
+            b.phase, &b.device, &b.message, &b.app, &b.title, &b.series, &b.artist,
+        )
+        && (
+            a.season, a.episode, a.playing, a.position, a.duration, a.can_seek,
+        ) == (
+            b.season, b.episode, b.playing, b.position, b.duration, b.can_seek,
+        )
+}
+
+impl Remote {
+    pub(super) fn select_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .controller
+            .as_ref()
+            .filter(|_| self.online && !self.connecting && !self.player.prefs.disabled)
+            .zip(self.room())
+            .and_then(|(host, room)| {
+                let activity = room.current.as_ref().filter(|id| !id.is_empty())?;
+                let starting = self
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|(id, _, _)| *id == room.id);
+                (!starting).then(|| (host.clone(), room.id.clone(), activity.clone()))
+            });
+        if target == self.player.target {
+            return;
+        }
+        // The worker keys on controller/activity. A room switch still invalidates the UI.
+        if let (Some((host, _, activity)), Some((old_host, _, old_activity))) =
+            (&target, &self.player.target)
+            && (host, activity) == (old_host, old_activity)
+        {
+            self.player.backend.select(None);
+        }
+        self.player.backend.select(
+            target
+                .as_ref()
+                .map(|(host, _, activity)| (host.as_str(), activity.as_str())),
+        );
+        self.player.target = target;
+        self.player.snapshot = Snapshot::default();
+        self.player.artwork = None;
+        self.player.submitting_pin = false;
+        self.close_player_dialog(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player.target.is_none() {
+            return;
+        }
+        let snapshot = self.player.backend.snapshot();
+        let previous = &self.player.snapshot;
+        let same_artwork = match (&previous.artwork, &snapshot.artwork) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_text(previous, &snapshot) && same_artwork {
+            return;
+        }
+        let phase_changed = previous.phase != snapshot.phase;
+        if !same_artwork {
+            self.player.artwork = snapshot.artwork.as_ref().and_then(|bytes| {
+                let format = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    ImageFormat::Png
+                } else if bytes.starts_with(b"\xff\xd8\xff") {
+                    ImageFormat::Jpeg
+                } else {
+                    return None;
+                };
+                Some(Arc::new(Image::from_bytes(format, bytes.as_ref().clone())))
+            });
+        }
+        self.player.snapshot = snapshot;
+        if phase_changed {
+            self.player.submitting_pin = false;
+            match self.player.snapshot.phase {
+                Phase::Pin
+                    if self.overlay == Some(Overlay::AppleTvPin)
+                        || self.overlay.is_none() && !self.compact =>
+                {
+                    self.open_pin(window, cx);
+                }
+                Phase::Pairing if self.overlay == Some(Overlay::AppleTvPin) => {
+                    self.player.submitting_pin = true;
+                    window.focus(&self.focus, cx);
+                }
+                _ if self.overlay == Some(Overlay::AppleTvPin) => {
+                    self.close_player_dialog(window, cx)
+                }
+                _ => {}
+            }
+        }
+        if !self.compact
+            || matches!(
+                self.overlay,
+                Some(Overlay::AppleTvPin | Overlay::AppleTvForget)
+            )
+        {
+            cx.notify();
+        }
+    }
+
+    fn open_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_holds();
+        self.overlay = Some(Overlay::AppleTvPin);
+        self.player.pin.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+    }
+
+    fn close_player_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.overlay,
+            Some(Overlay::AppleTvPin | Overlay::AppleTvForget)
+        ) {
+            return;
+        }
+        self.player
+            .pin
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.overlay = None;
+        self.guard_pointer();
+        window.focus(&self.focus, cx);
+    }
+
+    pub(super) fn player_action(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let phase = self.player.snapshot.phase;
+        let settings = self.overlay == Some(Overlay::Integrations);
+        match action {
+            Action::SettingsDone if settings => {
+                self.overlay = None;
+                self.guard_pointer();
+            }
+            Action::Toggle if settings => {
+                self.player.prefs.disabled = !self.player.prefs.disabled;
+                self.save_preferences();
+            }
+            Action::DismissSession | Action::DismissAlways
+                if self.overlay.is_none() && phase == Phase::Available =>
+            {
+                let s = &self.player.snapshot;
+                let permanent = matches!(action, Action::DismissAlways);
+                self.player
+                    .prefs
+                    .dismiss(&s.device_key, &s.device, permanent);
+                self.guard_pointer();
+                self.notice(if permanent {
+                    "Pairing hidden. Restore it in Integrations.".into()
+                } else {
+                    "Pairing hidden until you quit. Restore it in Integrations.".into()
+                });
+                if permanent {
+                    self.save_preferences();
+                }
+            }
+            Action::Pair
+                if (settings || self.overlay.is_none())
+                    && matches!(phase, Phase::Available | Phase::Error) =>
+            {
+                self.overlay = None;
+                self.guard_pointer();
+                self.player.backend.pair();
+            }
+            Action::OpenPin if self.overlay.is_none() && phase == Phase::Pin => {
+                self.open_pin(window, cx)
+            }
+            Action::SubmitPin
+                if self.overlay == Some(Overlay::AppleTvPin)
+                    && phase == Phase::Pin
+                    && !self.player.submitting_pin =>
+            {
+                let pin = self.player.pin.read(cx).value();
+                if valid_pin(&pin) {
+                    self.player.backend.pin(&pin);
+                    self.player.submitting_pin = true;
+                    window.focus(&self.focus, cx);
+                    self.player
+                        .pin
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+            }
+            Action::Cancel
+                if self.overlay == Some(Overlay::AppleTvPin)
+                    || self.overlay.is_none() && matches!(phase, Phase::Pairing | Phase::Pin) =>
+            {
+                self.player.backend.cancel();
+                self.close_player_dialog(window, cx);
+            }
+            Action::OpenForget
+                if (settings || self.overlay.is_none())
+                    && matches!(phase, Phase::Connected | Phase::Error) =>
+            {
+                self.end_holds();
+                self.overlay = Some(Overlay::AppleTvForget);
+            }
+            Action::Forget if self.overlay == Some(Overlay::AppleTvForget) => {
+                self.player.backend.forget();
+                self.close_player_dialog(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn player_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        action: Action,
+        primary: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = &self.theme;
+        let (bg, ink) = if primary {
+            (theme.accent, theme.onaccent)
+        } else {
+            (theme.raised, theme.text)
+        };
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(action.label())
+            .flex_none()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(bg)
+            .text_color(ink)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.85))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.pointer_blocked() {
+                    this.perform(Intent::Player(action), window, cx);
+                }
+            }))
+            .child(label)
+    }
+
+    pub(super) fn showing_media(&self) -> bool {
+        self.player.snapshot.phase == Phase::Connected
+    }
+
+    pub(super) fn now_playing_card(&self, cx: &Context<Self>) -> Option<Div> {
+        let s = &self.player.snapshot;
+        if s.phase == Phase::Hidden
+            || (s.phase == Phase::Available && self.player.prefs.dismissed(&s.device_key))
+        {
+            return None;
+        }
+        let theme = &self.theme;
+        let connected = s.phase == Phase::Connected;
+        let heading = div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(theme.dim)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if connected {
+                        "NOW PLAYING"
+                    } else {
+                        "APPLE TV NOW PLAYING"
+                    }),
+            );
+        let heading = match s.phase {
+            Phase::Available => heading.child(self.player_button(
+                "apple-tv-pair",
+                "Pair Apple TV",
+                Action::Pair,
+                true,
+                cx,
+            )),
+            Phase::Connected => heading.child(self.player_button(
+                "apple-tv-disconnect",
+                "Disconnect",
+                Action::OpenForget,
+                false,
+                cx,
+            )),
+            Phase::Pairing => heading.child(self.player_button(
+                "apple-tv-cancel",
+                "Cancel",
+                Action::Cancel,
+                false,
+                cx,
+            )),
+            Phase::Pin => heading
+                .child(self.player_button("apple-tv-pin", "Enter PIN", Action::OpenPin, true, cx))
+                .child(self.player_button("apple-tv-cancel", "Cancel", Action::Cancel, false, cx)),
+            Phase::Error => heading
+                .child(self.player_button(
+                    "apple-tv-forget-open",
+                    "Forget pairing",
+                    Action::OpenForget,
+                    false,
+                    cx,
+                ))
+                .child(self.player_button(
+                    "apple-tv-retry",
+                    "Retry pairing",
+                    Action::Pair,
+                    true,
+                    cx,
+                )),
+            Phase::Hidden => heading,
+        };
+        let card = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(6.0))
+            .w_full()
+            .max_w(px(520.0))
+            .mx_auto()
+            .mb(px(if connected { 8.0 } else { 14.0 }))
+            .p(px(10.0))
+            .bg(theme.chrome)
+            .border_1()
+            .border_color(theme.line)
+            .rounded(px(10.0))
+            .child(heading)
+            .when(!s.message.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if s.phase == Phase::Error {
+                            theme.warn
+                        } else {
+                            theme.dim
+                        })
+                        .child(s.message.clone()),
+                )
+            });
+        if s.phase == Phase::Available {
+            let row = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(theme.dim)
+                        .child(s.device.clone()),
+                )
+                .child(self.player_button(
+                    "hide-pair",
+                    "Don’t show again",
+                    Action::DismissAlways,
+                    false,
+                    cx,
+                ))
+                .child(self.player_button("dismiss-pair", "×", Action::DismissSession, false, cx));
+            Some(card.child(row))
+        } else if connected {
+            Some(card.child(self.playback_details(cx)))
+        } else {
+            Some(card.when(!s.device.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.dim)
+                        .truncate()
+                        .child(s.device.clone()),
+                )
+            }))
+        }
+    }
+
+    fn playback_details(&self, cx: &Context<Self>) -> Div {
+        let s = &self.player.snapshot;
+        let theme = &self.theme;
+        let secondary = secondary_text(s);
+        let state = if s.playing {
+            "Playing"
+        } else if !s.title.is_empty() || s.position.is_some() {
+            "Paused"
+        } else {
+            ""
+        };
+        let app_and_state = if s.app.is_empty() {
+            state.to_owned()
+        } else if state.is_empty() {
+            s.app.clone()
+        } else {
+            format!("{} · {state}", s.app)
+        };
+        let text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.0))
+            .when(!app_and_state.is_empty(), |text| {
+                text.child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(theme.dim)
+                        .child(app_and_state),
+                )
+            })
+            .when(!s.title.is_empty(), |text| {
+                text.child(
+                    div()
+                        .truncate()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(s.title.clone()),
+                )
+            })
+            .when(!secondary.is_empty(), |text| {
+                text.child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(theme.dim)
+                        .child(secondary),
+                )
+            })
+            .children(self.playback_timing(cx));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .when_some(self.player.artwork.clone(), |row, artwork| {
+                row.child(
+                    img(artwork)
+                        .object_fit(ObjectFit::Cover)
+                        .size(px(60.0))
+                        .flex_none()
+                        .rounded(px(7.0)),
+                )
+            })
+            .child(text)
+    }
+
+    fn playback_timing(&self, cx: &Context<Self>) -> Option<Div> {
+        let s = &self.player.snapshot;
+        let duration = s.duration.filter(|&seconds| seconds > 0);
+        if s.position.is_none() && duration.is_none() {
+            return None;
+        }
+        let position = s
+            .position
+            .map(|position| duration.map_or(position, |duration| position.min(duration)));
+        let theme = &self.theme;
+        let times = div()
+            .flex()
+            .justify_between()
+            .text_size(px(10.0))
+            .text_color(theme.dim)
+            .child(position.map(clock).unwrap_or_default())
+            .children(duration.map(|duration| match position {
+                Some(position) => format!("−{}", clock(duration - position)),
+                None => clock(duration),
+            }));
+        let Some(duration) = duration else {
+            return Some(times);
+        };
+        let fill = position.unwrap_or(0) as f32 / duration as f32;
+        let track = div()
+            .id("apple-tv-progress")
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(duration as f64)
+            .when_some(position, |track, position| {
+                track.aria_numeric_value(position as f64)
+            })
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(theme.line)
+                    .overflow_hidden()
+                    .child(div().w(relative(fill)).h_full().bg(theme.accent)),
+            );
+        let track = if s.can_seek {
+            let bounds = Rc::new(Cell::new(Bounds::default()));
+            let measured = bounds.clone();
+            let title = s.title.clone();
+            let app = s.app.clone();
+            let target = self.player.target.clone();
+            track
+                .child(
+                    canvas(move |bounds, _, _| measured.set(bounds), |_, (), _, _| {})
+                        .absolute()
+                        .inset_0(),
+                )
+                .role(Role::Slider)
+                .aria_label("Seek Apple TV playback")
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+                    let s = &this.player.snapshot;
+                    if this.overlay.is_some()
+                        || this.pointer_blocked()
+                        || !s.can_seek
+                        || s.phase != Phase::Connected
+                        || s.duration != Some(duration)
+                        || s.title != title
+                        || s.app != app
+                        || this.player.target != target
+                        || matches!(event, ClickEvent::Keyboard(_))
+                    {
+                        return;
+                    }
+                    let bounds = bounds.get();
+                    if let Some(seconds) = seek_seconds(
+                        f32::from(event.position().x - bounds.origin.x),
+                        f32::from(bounds.size.width),
+                        duration,
+                    ) {
+                        this.player.backend.seek(seconds);
+                    }
+                }))
+        } else {
+            track
+                .role(Role::ProgressIndicator)
+                .aria_label("Playback progress")
+        };
+        Some(div().mt(px(1.0)).child(track).child(times))
+    }
+
+    fn save_preferences(&mut self) {
+        let player = &mut self.player;
+        player.prefs_error = !player
+            .prefs_path
+            .as_deref()
+            .is_some_and(|path| player.prefs.write(path).is_ok());
+        if player.prefs_error {
+            self.notice("Couldn’t save settings. Changes apply only to this session.".into());
+        }
+    }
+
+    pub(super) fn integrations_dialog(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let prefs = &self.player.prefs;
+        let s = &self.player.snapshot;
+        let theme = &self.theme;
+        let row = || div().flex().flex_none().items_center().gap(px(8.0));
+        let name = |label: String| div().flex_1().min_w_0().truncate().child(label);
+        let mut content = div()
+            .id("integration-list")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .max_h(px(265.0))
+            .overflow_y_scroll()
+            .text_size(px(13.0))
+            .child(
+                row()
+                    .child(name("Apple TV Now Playing".into()))
+                    .child(self.player_button(
+                        "toggle-now-playing",
+                        if prefs.disabled { "Off" } else { "On" },
+                        Action::Toggle,
+                        !prefs.disabled,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.dim)
+                    .child(if prefs.disabled {
+                        "Turn on to resume. Saved pairings are kept."
+                    } else {
+                        "Manage the current player or restore a hidden pairing prompt."
+                    }),
+            );
+        if self.player.prefs_error {
+            content = content.child(
+                div()
+                    .text_color(theme.warn)
+                    .child("Settings unavailable. Changes apply only to this session."),
+            );
+        }
+        if !prefs.disabled {
+            if s.phase != Phase::Hidden && !prefs.dismissed(&s.device_key) {
+                let controls = match s.phase {
+                    Phase::Available => Some(("Pair", Action::Pair)),
+                    Phase::Connected | Phase::Error => Some(("Manage", Action::OpenForget)),
+                    _ => None,
+                };
+                let status = match s.phase {
+                    Phase::Connected => "Connected",
+                    Phase::Available => "Not paired",
+                    Phase::Error => "Unavailable",
+                    _ => "Pairing",
+                };
+                content = content.child(
+                    row()
+                        .child(name(s.device.clone()))
+                        .child(
+                            div()
+                                .text_color(theme.dim)
+                                .text_size(px(11.0))
+                                .child(status),
+                        )
+                        .when_some(controls, |r, (label, action)| {
+                            r.child(self.player_button("manage-current", label, action, false, cx))
+                        }),
+                );
+            } else if s.phase == Phase::Hidden {
+                content = content.child(
+                    div()
+                        .text_color(theme.dim)
+                        .text_size(px(12.0))
+                        .child("Select a room with an active Apple TV to pair or manage it."),
+                );
+            }
+            for (index, (key, label)) in prefs.dismissed_devices().enumerate() {
+                let key = key.clone();
+                let enable = div()
+                    .id(("restore-player", index))
+                    .role(Role::Button)
+                    .aria_label(format!("Show pairing prompt for {label}"))
+                    .bg(theme.raised)
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .text_size(px(11.0))
+                    .cursor_pointer()
+                    .child("Enable")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.overlay == Some(Overlay::Integrations) && !this.pointer_blocked() {
+                            this.player.prefs.restore(&key);
+                            this.save_preferences();
+                            this.guard_pointer();
+                            cx.notify();
+                        }
+                    }));
+                content = content.child(
+                    row()
+                        .child(name(label.clone()))
+                        .child(
+                            div()
+                                .text_color(theme.dim)
+                                .text_size(px(11.0))
+                                .child("Hidden"),
+                        )
+                        .child(enable),
+                );
+            }
+        }
+        self.player_dialog(
+            "Integrations",
+            content,
+            self.player_button("settings-done", "Done", Action::SettingsDone, true, cx),
+        )
+        .max_w(px(470.0))
+        .max_h(relative(1.0))
+    }
+
+    fn player_dialog(
+        &self,
+        title: &'static str,
+        content: impl IntoElement,
+        buttons: impl IntoElement,
+    ) -> Stateful<Div> {
+        let theme = &self.theme;
+        div()
+            .id("apple-tv-dialog")
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .max_w(px(380.0))
+            .p(px(16.0))
+            .border_1()
+            .border_color(theme.line)
+            .rounded(px(12.0))
+            .bg(theme.surface)
+            .role(Role::Dialog)
+            .aria_label(title)
+            .child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(content)
+            .child(div().flex().justify_end().gap(px(8.0)).child(buttons))
+    }
+
+    pub(super) fn pin_dialog(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let valid = valid_pin(&self.player.pin.read(cx).value()) && !self.player.submitting_pin;
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(self.player_button("apple-tv-pin-cancel", "Cancel", Action::Cancel, false, cx))
+            .when(valid, |buttons| {
+                buttons.child(self.player_button(
+                    "apple-tv-pin-submit",
+                    "Connect",
+                    Action::SubmitPin,
+                    true,
+                    cx,
+                ))
+            });
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_color(self.theme.dim)
+                    .child(if self.player.submitting_pin {
+                        "Checking the PIN…"
+                    } else {
+                        "Enter the four-digit PIN displayed on your Apple TV."
+                    }),
+            )
+            .when(!self.player.submitting_pin, |content| {
+                content.child(Input::new(&self.player.pin).aria_label("Four-digit Apple TV PIN"))
+            });
+        self.player_dialog("Pair Apple TV", content, buttons)
+    }
+
+    pub(super) fn forget_dialog(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                self.clickable("apple-tv-forget-cancel", "Cancel", Intent::Close, cx)
+                    .role(Role::Button),
+            )
+            .child(self.player_button(
+                "apple-tv-forget",
+                "Forget pairing",
+                Action::Forget,
+                true,
+                cx,
+            ));
+        self.player_dialog("Forget Apple TV pairing?",
+            div().text_color(self.theme.dim).child("Remove the saved pairing for this Apple TV. You can pair it again from Now Playing."),
+            buttons)
+    }
+}
+
+fn seek_seconds(offset: f32, width: f32, duration: u64) -> Option<u64> {
+    (width > 0.0 && (0.0..=width).contains(&offset))
+        .then(|| (f64::from(offset / width) * duration as f64).round() as u64)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/ui_atv.rs"]
+mod tests;

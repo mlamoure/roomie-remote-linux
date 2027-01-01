@@ -19,7 +19,7 @@ The [Roomie API](https://roomieremote.com/support) uses plain HTTP. Keep it on a
 Open the downloaded file in your software center, or run these commands in the download folder with Flatpak installed.
 
 ```sh
-flatpak install --user "./roomie-linux-0.4.0-$(uname -m).flatpak"
+flatpak install --user "./roomie-linux-0.5.0-$(uname -m).flatpak"
 flatpak run io.github.mlamoure.RoomieLinux
 ```
 
@@ -89,6 +89,7 @@ Press **?** in the app to see this table. Hover over a button for 0.7 seconds to
 | Start an activity | Alt+1 to Alt+9 |
 | Search rooms, activities and buttons | / or Ctrl+K |
 | Mini or full remote | T |
+| Integrations in the full remote | Ctrl+I |
 | Choose controller | Ctrl+, |
 | Keyboard shortcuts | ? |
 | Quit | Ctrl+Q |
@@ -121,6 +122,14 @@ dofile(os.getenv("HOME") .. "/.config/hypr/roomie-mini.lua")
 
 The rule keys off the window title "Roomie — Mini" and centers a 380 × 208 floating remote. **Full** returns a tiled window to the tiling layout; Hyprland determines its slot. A previously floating window returns to its original position and size. Leave fullscreen before switching.
 
+## What's new in 0.5.0
+
+- **Apple TV Now Playing** is optional in the Flatpak. In the full remote, select a room with a running Apple TV activity. Choose **Pair Apple TV** and enter the PIN shown on that player. The desktop Secret portal protects the pairing. Roomie still handles ordinary buttons, activities and volume.
+- **Playback details** can include artwork, title, episode, elapsed time and time left. Click the progress bar to seek when supported. The streaming app determines which details and controls are available.
+- **Integrations** opens from the gear or **Ctrl+I**. Use **×** on a pairing prompt to hide it until you quit or **Don’t show again** to remember your choice for that Apple TV. Select **Enable** in Integrations to restore a hidden prompt. Turning Apple TV Now Playing off keeps saved pairings.
+- **Network access** is needed from the desktop to the Apple TV for direct playback details and seeking. The app follows the playback device assigned in Roomie, including a player shared across rooms. If pairing fails, check AirPlay access and unlock your desktop keyring. The standard remote works without pairing.
+
+
 ## What's new in 0.4.0
 
 - **Long press.** Hold OK, Back, Home, Menu, Rewind or Fast forward, with the key or the mouse, and Roomie holds that button on the device until you let go.
@@ -147,7 +156,7 @@ cargo test --locked
 ROOMIE_HOST=controller.local cargo run --locked
 ```
 
-The tests use a local mock server. To build an Arch package run `cd packaging/arch && makepkg` from a clean checkout. To build a Flatpak bundle with Docker, run `packaging/flatpak/build.sh aarch64` or `packaging/flatpak/build.sh x86_64`. Look in `target/flatpak/` for the result.
+The tests use a local mock server. To build an Arch package run `cd packaging/arch && makepkg` from a clean checkout. To build a Flatpak bundle with Docker and uv, run `packaging/flatpak/build.sh aarch64` or `packaging/flatpak/build.sh x86_64`. Look in `target/flatpak/` for the result.
 
 The GUI tests run in a container with a headless compositor and no network. Build the Flatpak image once with `packaging/flatpak/build.sh x86_64`, then the test image with `docker build -t roomie-dev:x86_64 -f tests/Containerfile tests`. Build in it, then run the tests with no network:
 
