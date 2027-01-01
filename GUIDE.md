@@ -23,6 +23,16 @@ flatpak install --user "./roomie-linux-0.6.0-$(uname -m).flatpak"
 flatpak run io.github.mlamoure.RoomieLinux
 ```
 
+### Update
+
+Quit Roomie and download the new Flatpak. In the download folder, run
+
+```sh
+flatpak install --user --reinstall "./roomie-linux-0.6.0-$(uname -m).flatpak"
+```
+
+If you use the Omarchy bar widget, [install its new archive](#omarchy-bar) too.
+
 ### Find a controller
 
 On first launch the app opens a setup page and listens for Roomie announcements. Controllers appear under **Found on this network** as Roomie confirms them, each with its address and rooms. Choose one with the arrow keys or the mouse and press **Enter** or **Connect**. If yours isn't listed, type its hostname or IP address in **Or enter its address**, optionally followed by a port, such as `controller.local:47147` (no `http://` and no path). The app remembers the controller after a successful connection.
