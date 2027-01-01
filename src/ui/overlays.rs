@@ -26,6 +26,9 @@ impl Remote {
                 .items_start()
                 .pt(relative(0.1)),
             Overlay::Help => self.modal(self.help_dialog(cx)),
+            Overlay::Integrations => self.modal(self.integrations_dialog(cx)),
+            Overlay::AppleTvPin => self.modal(self.pin_dialog(cx)),
+            Overlay::AppleTvForget => self.modal(self.forget_dialog(cx)),
         }
     }
 }

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -EsB /app/lib/roomie-atv/roomie_atv.py "$@"

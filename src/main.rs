@@ -1,6 +1,7 @@
 mod backend;
 mod icons;
 mod instance;
+mod now_playing;
 mod ui;
 
 use std::time::Duration;

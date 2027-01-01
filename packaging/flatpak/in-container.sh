@@ -38,7 +38,12 @@ runtime=org.freedesktop.Platform/$arch/$branch
 sdk=org.freedesktop.Sdk/$arch/$branch
 EOF
 packaging/linux/install.sh "$binary" "$work/app/files"
-# Flatpak grants networking as a whole. Roomie controls which LAN destinations it uses.
+# The Freedesktop 26.08 runtime supplies Python 3.14 and libsecret.
+files="$work/app/files"
+mkdir -p "$files/lib/python3.14/site-packages"
+cp -a /wheels/. "$files/lib/python3.14/site-packages/"
+install -Dm755 packaging/flatpak/roomie-atv "$files/bin/roomie-atv"
+install -Dm644 -t "$files/lib/roomie-atv" helper/roomie_atv.py helper/roomie_secrets.py
 flatpak build-finish --command=roomie-linux \
   --socket=wayland --socket=fallback-x11 --share=ipc --device=dri \
   --share=network --filesystem='~/.local/state/omarchy:ro' "$work/app"

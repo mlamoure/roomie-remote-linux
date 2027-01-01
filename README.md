@@ -15,13 +15,23 @@ Control your TV and music from your Linux desktop using the rooms and activities
 
 ## Get started
 
-You’ll need a **dedicated, always-on Roomie Primary Controller** running Roomie X 10.3 or newer with **Local Network Control** enabled. All commands go through Roomie.
+You’ll need a **dedicated, always-on Roomie Primary Controller** running Roomie X 10.3 or newer with **Local Network Control** enabled. Activity changes, remote buttons and volume go through Roomie. The optional Apple TV integration connects directly for media details and seeking.
 
 [Download Roomie Linux](https://github.com/mlamoure/roomie-remote-linux/releases/latest) · [Installation guide](GUIDE.md#install-and-connect)
 
 On first launch, choose a controller found on your network or enter its address. The app remembers your choice.
 
-[Keyboard shortcuts](GUIDE.md#keyboard-controls) · [Mini remote](GUIDE.md#mini-remote) · [What's new in 0.4.0](GUIDE.md#whats-new-in-040)
+[Keyboard shortcuts](GUIDE.md#keyboard-controls) · [Mini remote](GUIDE.md#mini-remote) · [What's new in 0.5.0](GUIDE.md#whats-new-in-050)
+
+## Apple TV Now Playing
+
+In the Flatpak, select a room with a running Apple TV activity and choose **Pair Apple TV** in the full remote. Enter the four digits shown on the Apple TV. The app uses the playback button mapping to find the right player, even when another room shares it. Pair each player once per desktop and controller. Your desktop keyring protects the pairing.
+
+Choose **×** to hide the pairing prompt until you quit the app, or **Don’t show again** to keep it hidden for this Apple TV across activities and restarts. Open the **Integrations** gear in the full remote (**Ctrl+I**) and choose **Enable** next to a hidden player to restore its prompt. You can pair or manage the current player here. Turn **Apple TV Now Playing** off to stop all Apple TV connections without removing pairings or changing prompt preferences.
+
+When the streaming app supplies them, the remote shows artwork, title, episode information, elapsed time and time left. Click the progress bar to jump when seeking is available. Live streams and some apps omit timing or artwork. Regular controls work without pairing. Choose **Disconnect**, then **Forget pairing** to remove a saved pairing.
+
+The desktop needs network access to the player and a working Secret portal. If pairing fails, check AirPlay access, unlock your keyring and retry. The Flatpak includes [pyatv](https://pyatv.dev/). Native installs without a helper keep the standard remote.
 
 ## Activity icons
 

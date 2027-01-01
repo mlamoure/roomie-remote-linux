@@ -287,4 +287,46 @@ if command -v Xvfb >/dev/null; then
 else
   echo "desktop.sh: X11 checks skipped (no Xvfb in this image)"
 fi
+
+# Exercise pairing against a synthetic helper, including a leading zero.
+# A PIN or Return escaping the dialog would press a button on the controller.
+bash "$here/shots.sh" MOCK_APPLE_TV=1 ROOMIE_ATV_HELPER="$here/mock_atv.py" \
+  click:755,150 wait:1 type:0123 key:Return wait:1 shot:playing \
+  click:675,216 wait:1 shot:seek click:87,134 wait:1 shot:switched
+test ! -s /evidence/requests.txt
+python3 - <<'PYTEST'
+from PIL import Image
+
+def frame(name):
+    return Image.open(f"/evidence/{name}.png").convert("RGB")
+
+playing, seek, switched = map(frame, ("playing", "seek", "switched"))
+art = (21, 213, 141)
+assert playing.getpixel((330, 190)) == art, "missing artwork"
+assert playing.getpixel((625, 216)) != seek.getpixel((625, 216)), "seek did not advance"
+assert switched.getpixel((330, 190)) != art, "artwork survived a room switch"
+PYTEST
+echo "desktop.sh: Apple TV checks passed"
+
+# Dismiss temporarily, restore through the keyboard-opened dialog, then
+# dismiss persistently. The gear and global switch must not send remote keys.
+bash "$here/shots.sh" MOCK_APPLE_TV=1 ROOMIE_ATV_HELPER="$here/mock_atv.py" \
+  shot:offer click:787,183 shot:temporary \
+  sh:'test ! -e "$XDG_CONFIG_HOME/roomie-linux/apple-tv.json"' \
+  key:ctrl+i click:610,370 key:Escape wait:0.5 shot:restored \
+  click:710,182 shot:permanent \
+  sh:'grep -q "Test player" "$XDG_CONFIG_HOME/roomie-linux/apple-tv.json"' \
+  click:750,22 click:610,370 wait:0.5 click:620,305 key:Escape shot:disabled \
+  sh:'grep -q "\"disabled\":true" "$XDG_CONFIG_HOME/roomie-linux/apple-tv.json"'
+test ! -s /evidence/requests.txt
+python3 - <<'PYTEST'
+from PIL import Image
+
+def offered(name):
+    image = Image.open(f"/evidence/{name}.png").convert("RGB")
+    return image.getpixel((715, 148)) == (152, 188, 223)
+
+assert offered("offer") and offered("restored")
+assert not any(map(offered, ["temporary", "permanent", "disabled"]))
+PYTEST
 echo "desktop.sh: all checks passed"

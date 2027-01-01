@@ -9,6 +9,7 @@ pub enum Glyph {
     Close,
     Mini,
     Full,
+    Gear,
     Power,
     Up,
     Down,
@@ -35,12 +36,13 @@ pub enum Glyph {
 
 impl Glyph {
     #[cfg(test)]
-    pub const ALL: [Glyph; 27] = [
+    pub const ALL: [Glyph; 28] = [
         Glyph::Logo,
         Glyph::Search,
         Glyph::Close,
         Glyph::Mini,
         Glyph::Full,
+        Glyph::Gear,
         Glyph::Power,
         Glyph::Up,
         Glyph::Down,
@@ -73,6 +75,10 @@ impl Glyph {
             Glyph::Close => ("M5 5l14 14M19 5L5 19", false),
             Glyph::Mini => ("M2 4h20v16H2zM11 11h8v6h-8z", false),
             Glyph::Full => ("M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6", false),
+            Glyph::Gear => (
+                "M10 3h4l.7 2.6 1.4.8 2.6-.7 2 3.5-1.9 1.9v1.8l1.9 1.9-2 3.5-2.6-.7-1.4.8L14 21h-4l-.7-2.6-1.4-.8-2.6.7-2-3.5 1.9-1.9v-1.8L3.3 9.2l2-3.5 2.6.7 1.4-.8L10 3zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z",
+                false,
+            ),
             Glyph::Power => ("M12 2v10M6 5a9 9 0 1 0 12 0", false),
             Glyph::Up => ("M6 15l6-6 6 6", false),
             Glyph::Down => ("M6 9l6 6 6-6", false),

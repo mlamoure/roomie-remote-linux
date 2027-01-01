@@ -27,6 +27,7 @@ impl Remote {
                 div()
                     .flex()
                     .flex_1()
+                    .when(!self.compact && !setup, |brand| brand.min_w_0())
                     .items_center()
                     .gap(px(9.0))
                     .child(glyph_stroke(Glyph::Logo, 20.0, 2.2, self.theme.accent))
@@ -35,11 +36,12 @@ impl Remote {
                             .text_size(px(if self.compact { 13.0 } else { 14.0 }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .whitespace_nowrap()
+                            .when(!self.compact && !setup, |name| name.truncate())
                             .child("Roomie Remote"),
                     ),
             )
             .when(!self.compact && !setup, |header| {
-                header.child(self.search_field(width < px(560.0), cx))
+                header.child(self.search_field(width < px(592.0), cx))
             })
             .child(
                 div()
@@ -50,15 +52,18 @@ impl Remote {
                     .gap(px(4.0))
                     .when(!setup, |right| {
                         right
-                            .child(self.status_button(self.compact || width < px(440.0), cx))
-                            .child(self.mode_toggle(cx))
+                            .child(self.status_button(self.compact || width < px(472.0), cx))
+                            .when(!self.compact, |right| {
+                                right.child(self.integrations_button(cx))
+                            })
+                            .child(self.mode_toggle(!self.compact && width < px(360.0), cx))
                     })
                     .children(self.window_controls(self.csd, cx)),
             );
         self.window_drag(header, window, cx)
     }
 
-    /// The search field is a button that opens Search; under 560 px it is just the icon.
+    /// The search field is a button that opens Search; in narrow windows it is just the icon.
     fn search_field(&self, icon_only: bool, cx: &Context<Self>) -> Stateful<Div> {
         let field = header_button(self, "header-search", Intent::Search, cx)
             .h(px(30.0))
@@ -112,7 +117,16 @@ impl Remote {
             .when(!dot_only, |button| button.child(text))
     }
 
-    fn mode_toggle(&self, cx: &Context<Self>) -> Stateful<Div> {
+    fn integrations_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        header_button(self, "integrations", Intent::Integrations, cx)
+            .size(px(28.0))
+            .flex_none()
+            .justify_center()
+            .aria_label("Integrations")
+            .child(glyph(Glyph::Gear, 16.0, self.theme.text))
+    }
+
+    fn mode_toggle(&self, icon_only: bool, cx: &Context<Self>) -> Stateful<Div> {
         let (icon, text, label) = if self.compact {
             (Glyph::Full, "Full", "Show full remote")
         } else {
@@ -124,7 +138,7 @@ impl Remote {
             .px(px(8.0))
             .aria_label(label)
             .child(glyph(icon, 15.0, self.theme.text))
-            .child(text)
+            .when(!icon_only, |button| button.child(text))
     }
 
     /// The window controls part: only a close button, and only when the app draws its own
